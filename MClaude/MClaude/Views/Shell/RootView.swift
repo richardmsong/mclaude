@@ -117,6 +117,31 @@ struct RootView: View {
             }
         }
         .background(Theme.bgPage.ignoresSafeArea())
+        #if DEBUG
+        // Simulator check (Ops F-29): `-MClaudeDrawerLoop YES` loads 5 older-history pages for the
+        // open session, then opens and closes the drawer 4 times, 3 s apart.
+        .task {
+            guard UserDefaults.standard.bool(forKey: "MClaudeDrawerLoop") else { return }
+            try? await Task.sleep(for: .seconds(6))
+            if let id = selectedSessionId {
+                for _ in 0..<5 { _ = await appState.loadOlderEvents(sessionId: id); try? await Task.sleep(for: .milliseconds(400)) }
+            }
+            try? await Task.sleep(for: .seconds(3))
+            for _ in 0..<3 {
+                setDrawer(true); try? await Task.sleep(for: .seconds(3))       // F-29: open over a long transcript
+                setDrawer(false); try? await Task.sleep(for: .seconds(3))
+            }
+            // F-30: switch sessions from the drawer, then back to the long one
+            let home = selectedSessionId
+            for _ in 0..<3 {
+                guard let other = appState.sessions.first(where: { $0.id != home })?.id else { break }
+                setDrawer(true); try? await Task.sleep(for: .seconds(2))
+                selectedSessionId = other; setDrawer(false); try? await Task.sleep(for: .seconds(3))
+                setDrawer(true); try? await Task.sleep(for: .seconds(2))
+                selectedSessionId = home; setDrawer(false); try? await Task.sleep(for: .seconds(3))
+            }
+        }
+        #endif
         .sheet(isPresented: $showNewSession) {
             NewSessionSheet { newId in
                 if let newId { selectedSessionId = newId }

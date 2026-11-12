@@ -423,12 +423,22 @@ struct ConversationView: View {
         }
     }
 
-    /// Where the lazy history ends and the normally laid-out newest rows begin: the last 40 to 59
-    /// rows are laid out normally. The cut moves in steps of 20, so a row only crosses from one
-    /// stack to the other (and is rebuilt) once per 20 new rows.
-    static let eagerRows = 40
+    /// Where the lazy history ends and the normally laid-out newest rows begin: the last 15 to 21
+    /// rows are laid out normally, and the cut moves in steps of 7, so a row only crosses from one
+    /// stack to the other (and is rebuilt) once per 7 new rows. 40 to 59 (builds 138-151) made
+    /// every session switch build them all at once (Ops F-30); the blank-screen repro is clean
+    /// with as few as 10.
+    static var eagerRows: Int {
+        #if DEBUG
+        // Simulator check (Ops F-30): `-MClaudeEagerRows N` overrides the size.
+        let n = UserDefaults.standard.integer(forKey: "MClaudeEagerRows")
+        if n > 0 { return n }
+        #endif
+        return 15
+    }
     static func eagerCut(_ count: Int) -> Int {
-        max(0, ((count - eagerRows) / 20) * 20)
+        let step = max(5, eagerRows / 2)
+        return max(0, ((count - eagerRows) / step) * step)
     }
 
     /// Scroll so the card that delivered `focus.findingId` is at the top, ring it, and stop
