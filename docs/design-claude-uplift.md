@@ -328,6 +328,20 @@ Added 2026-11-04 (Richard: "handle /compact gracefully"). Behaviour was checked 
   - The divider is rendered in PDF / Full Page exports (without the chevron) and written as `--- Context compacted ---` in text exports.
   - Token counts are formatted as `812`, `23.5k`, or `982k` (≥100k rounded to whole k).
 
+## Context full ("Prompt is too long")
+
+Added 2026-11-12 (Richard, on a session stuck at 98% that answered every message with "Prompt is too long": "Tap to compact would be nice"). Behaviour was checked against CLI 2.1.322.
+
+- **What the CLI does:** when the conversation no longer fits the model's context, the turn ends without calling the model. It sends one assistant message with `model: "<synthetic>"` and the text "Prompt is too long" (the transcript marks it `isApiErrorMessage`, `error: "invalid_request"`), then the `result`. Every later message fails the same way, in about a second. `/compact` still works: on a fork of a stuck session it dropped the oldest ~1M tokens, then summarized the rest down to 6.5k tokens in 37 s. A failed compaction reports text starting with "Error during compaction".
+- **Server:** no special handling. The error is a normal `.text` event with model `<synthetic>`, both live and in history.
+- **App: the Context full card.**
+  - **When it shows:** walking back from the newest event, skipping user messages and turn-duration rows, the first other event is a context-full error: a `.text` event with model `<synthetic>` whose text (trimmed) starts with "Prompt is too long" or "Error during compaction". It's hidden while a turn is running, while a sent message is still pending, and in exports.
+  - **Where:** one row at the bottom of the transcript, below the error and its turn row, and above the queue group.
+  - **Look:** a raised card with a gauge glyph and the title "Context is full", then the line "Claude can't take more messages in this conversation. Compacting summarizes it so you can keep going." and a clay **Compact conversation** button.
+  - **Compact conversation:** sends `/compact`, the same as typing it in the composer (pending bubble, then the Working row reads "Compacting conversation…"). The card goes away while that runs. When compaction succeeds, its marker is now the newest output, so the card doesn't come back.
+  - **If compaction didn't help:** the stretch from the newest event back to the last event that isn't a user message, a turn-duration row or a context-full error holds a `/compact` user message (with or without arguments). Then compaction was already tried since the context filled up. The card's line then reads "Compacting didn't free enough room. Start a new session in this project and tell Claude where you left off." Its buttons are a clay **New session** button and a sunken **Compact again** button. New session creates a session in this session's project at once and opens it, the same as long-pressing the header's new-session button. Where the session's project isn't known, it opens the project picker instead. Compact again sends `/compact` again.
+  - The error text itself still renders as a normal assistant reply above the card.
+
 ## Local slash commands (`/reload-plugins`, `/cost` …)
 
 Added 2026-11-07 (Richard: "Reload plugins doesn't get acknowledged as a response"). Behaviour was checked against a real headless run (CLI 2.1.317). It covers commands the CLI runs itself, without calling the model. `/compact` has its own section above.
