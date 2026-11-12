@@ -202,8 +202,17 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
                 try await client.flushQueue(sessionId: id)
             case "reply":
                 let text = (message["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else { return false }
-                _ = try await client.sendInput(id: id, text: text)
+                guard !text.isEmpty else {
+                    VoiceProbe.watchReply(sessionId: id, message: message, sent: nil, error: nil)   // telemetry
+                    return false
+                }
+                do {
+                    _ = try await client.sendInput(id: id, text: text)
+                    VoiceProbe.watchReply(sessionId: id, message: message, sent: text, error: nil)   // telemetry
+                } catch {
+                    VoiceProbe.watchReply(sessionId: id, message: message, sent: text, error: error)   // telemetry
+                    throw error
+                }
             default:
                 return false
             }

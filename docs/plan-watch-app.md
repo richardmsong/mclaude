@@ -24,7 +24,7 @@ The watch handles the whole check-in loop without the iPhone leaving your pocket
 | Look | Black background with Claude accents (2026-11-06). |
 | Data path | The watch never talks to the network or holds the server token; the iPhone app relays (2026-11-06). |
 | Full message | A button on the session screen shows Claude's last answer in full, rendered (2026-11-07; replaced 2026-11-12: the turn view shows the whole turn). |
-| Talk | Talk to the session on its screen, transcribed on the watch with Apple's dictation; tapping Done in dictation is fine (2026-11-07). |
+| Talk | Talk to the session on its screen, transcribed on the watch with Apple's dictation; tapping Done in dictation is fine (2026-11-07). One compose button opens the system text input, which offers dictation, keyboard and Scribble; current watchOS always shows that picker, so separate Type and Talk buttons did the same thing (2026-11-12). No private APIs to force dictation. |
 | Live view | While a session works, follow its train of thought: Claude's thinking and text as they're written, not its commands. As little delay as possible, pushed rather than polled (2026-11-10). |
 | Session screen | One conversation-style screen that never swaps layouts: the latest turn (what started it, then Claude's thinking and reply) streams in while Claude works and simply stops growing when it's done, with the recap as one line on top and a Past turns button to review earlier turns (2026-11-11: the swap between the recap and the live feed was "jarring/disjointed"; replaced 2026-11-12 by the turn view). |
 | List summary | No summary line of counts at the top of the list (2026-11-11: "I don't even like that one unread message. I don't really care."). |
@@ -111,7 +111,7 @@ The watch sends requests; the iPhone app (woken in the background if needed) han
   - `"approve"` → `POST /sessions/:id/approve`.
   - `"deny"` → `POST /sessions/:id/cancel`.
   - `"continue"` → sends the message "Continue." (`POST /sessions/:id/input`).
-  - `"reply"` with `"text"` → sends that text as a message.
+  - `"reply"` with `"text"` → sends that text as a message. It also carries `"input"`, what the watch's text input returned, which the iPhone app logs (docs/plan-observability.md → Voice input): `"pieces"` (each `{"type", "text"}` as returned, in order), `"openMs"` (how long the input was open), `"watchBuild"` and `"watchOS"`.
   - `"stop"` → `POST /sessions/:id/cancel` (interrupts the running turn; the turn ends and anything queued is delivered, as usual).
   - `"sendNow"` → `POST /sessions/:id/queue/flush` (interrupts Claude's current step so it reads the queue now, like the phone's Send now).
   - An action also marks the session read.
@@ -219,7 +219,7 @@ Tapping a session opens straight into one turn: the one Claude is streaming, or 
   - **Text** in the primary colour with its full formatting (headings, lists, bold, code).
   - **Tool runs:** each run of consecutive tool blocks is one tappable line (muted, with a `chevron.right`): what ran, joined with " · ", then its time. What ran counts the run's tools by kind: `Read`/`Grep`/`Glob` → "read N files" / "searched N times"; `Bash` → "ran N commands"; `Edit`/`Write`/`NotebookEdit` → "edited N files"; `WebFetch`/`WebSearch` → "searched the web"; `Agent`/`Task` → "ran N agents"; anything else → its name ("used Playwright"). The first part is capitalised ("Read 3 files · ran 2 commands"). The time is `⋯ 12s` counting up while the run is going, then `41s` (or `2m 5s`). Tapping it opens the Tool run screen for those calls.
   - A block still being written ends with a clay cursor. While a turn is starting and nothing has arrived yet: "Starting…".
-- **Sending a prompt** (Type or Talk) while Claude isn't working clears the screen at once to your prompt as the first message, with "Starting…" below it, until the new turn arrives. While Claude is working, what you send joins the queue (shown under the turn) and the screen switches when it becomes the next turn.
+- **Sending a prompt** (the compose button) while Claude isn't working clears the screen at once to your prompt as the first message, with "Starting…" below it, until the new turn arrives. While Claude is working, what you send joins the queue (shown under the turn) and the screen switches when it becomes the next turn.
 - **Queued:** under the turn, when the session's queue isn't empty: a small muted `QUEUED` label, each queued message (oldest first) as a muted bubble with a dashed outline, and "Claude reads these at its next step".
 - **Waiting on you**, under the turn:
   - **Question** (`kind: "question"`): a card per question with its text and its options as rows (radio for single-select, checkbox for multi-select), plus **Other…**, which opens text input (dictation, Scribble or keyboard) and selects Other with that text. **Send** (clay capsule) is enabled once every question has an answer; it sends `answer`. Single-select: the option label (or the Other text). Multi-select: ticked labels in option order, Other text last, joined with ", ".
@@ -227,9 +227,7 @@ Tapping a session opens straight into one turn: the one Claude is streaming, or 
 - **Continue** (secondary capsule, under the turn): when the session isn't working or waiting and its recap's `nextBy` is `"claude"`.
 - **Bottom toolbar** (the watch's bottom bar, always in view), round buttons:
   - **Stop / Send now** (leading), only while Claude works: `stop.fill` in the danger colour, labelled Stop, sending `stop` when nothing is queued; `paperplane.fill` in clay, labelled Send now, sending `sendNow` when something is queued. Either way Claude's current work is interrupted; with a queue, Claude reads the queued messages next.
-  - **Type** (`keyboard`): opens the watch's text input (keyboard, Scribble or dictation); a non-blank result is sent as `reply`.
-  - **Talk** (`mic.fill`, clay): see Talk below.
-  - Type and Talk are hidden while a question is pending (answer it with the card).
+  - **Compose** (`mic.fill`, clay, labelled "Compose"): see Compose below. Hidden while a question is pending (answer it with the card).
 - **In flight:** a button shows a spinner while its action runs, and the action buttons are disabled meanwhile. Success plays the watch's success haptic and refreshes; failure plays the failure haptic and shows "Couldn't send. Try again." under the turn, keeping any selections.
 - **Scrolling:** the screen opens at the top, on the prompt. While Claude writes, the newest line stays in view just above the toolbar (following). On watchOS 11 and later, scrolling it yourself (a drag or the Digital Crown) stops following, and coming to rest at the bottom follows again; a new turn starts at its prompt and follows again. On watchOS 10 it always follows while Claude writes.
 - **Push, then poll:** while the screen is open the watch asks the iPhone for the live turn (`live` request) when it opens and every 3 seconds, and applies each pushed `liveFrame` as it arrives. A frame applies only when its `turn` matches and it continues from the blocks the watch has (no gap in `index`); otherwise the watch re-requests the live turn. If no frame has arrived for 1.5 seconds while the turn is active, the watch requests the live turn every second until frames resume. When a turn ends, the watch refreshes so the state catches up and loads the finished turn whole from history.
@@ -247,12 +245,12 @@ Titled with the run's summary ("Read 3 files · ran 2 commands"). A spinner whil
 - its output in a small monospaced font on a raised card (wrapping, not scrolling sideways), in the danger colour when it was an error; "Running…" while it has no result yet.
 "Couldn't load the tools" with a Retry button when the request fails or the iPhone isn't reachable.
 
-### Talk
+### Compose
 
-- Tapping **Talk** opens Apple's dictation on the watch directly: the text appears as you speak, and you tap **Done** when you're finished. The transcription happens on the watch; the iPhone only relays the message.
-- **Done** with non-blank text sends it right away as `reply` (while Claude is working, the server queues it as usual). The Talk button shows a spinner while sending; success plays the success haptic; failure plays the failure haptic, shows "Couldn't send. Try again." and keeps the text so it can be sent again with Type.
-- **Cancel**, or Done with nothing said, sends nothing.
-- If dictation can't be opened, the watch's text input (as for Type) opens instead.
+- Tapping **Compose** opens the watch's system text input, which offers dictation, the keyboard and Scribble. With dictation, the text appears as you speak, and you tap **Done** when you're finished. The transcription happens on the watch; the iPhone only relays the message.
+- **Done** with non-blank text sends it right away as `reply` (while Claude is working, the server queues it as usual). The button shows a spinner while sending; success plays the success haptic; failure plays the failure haptic, shows "Couldn't send. Try again." and keeps the text: the next tap of Compose offers it as a suggestion at the top of the input, so one tap sends it again. A successful send clears it.
+- **Cancel**, or Done with nothing entered, sends nothing.
+- If the text input can't be opened, the failure haptic plays.
 
 ### Notifications
 

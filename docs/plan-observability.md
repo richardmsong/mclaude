@@ -183,6 +183,25 @@ Richard, 2026-11-09: queued messages vanished when he switched sessions. The ser
   - **The app drops a stale frame:** one whose `seq` is lower than the highest it has applied on the current connection. That highest `seq` resets on every new connection, since a restarted server counts from 1 again. Frames without `seq` (older servers) are always applied.
 - **Phone:** for the open session, a `mclaude.queue.frame` record each time the frame's queue or delivered ids change (switching to another session counts as a change). It carries the session ID, `seq`, `queue_ids` and `delivered_ids` (comma-separated), and `previous_seq`, the highest `seq` applied before it. A dropped stale frame also records, with `stale` = true, when its ids differ. Frames that change nothing record nothing.
 
+## Voice input
+
+Richard, 2026-11-12: a long spoken prompt arrived as only its last phrase ("with that irrelevant context.", the first message of s84). The live text had shown all of it. Nothing recorded whether it came from the phone's hold-to-talk or the watch, or which step cut it. These records follow every spoken or watch-typed message from where it's transcribed to the server, each tagged with where it came from, so the next one shows the step that lost the words. They only observe; nothing about sending changes.
+
+- **Phone hold-to-talk: each press is a trace.** Its root span, `voice.press`, runs from the press that starts recording to the send or cancel. Presses that never start recording record nothing.
+  - Every recognizer result is a timeline entry: ms since the press, `final`, the text, its word count, whether the recognizer marked it the end of an utterance, its segment count, and its first segment's timestamp (a restart after a pause shows as the text starting over).
+  - A recognizer error is an entry with its domain and code.
+  - **Release:** an entry with ms since the press and how waiting for the closing result ended: `final` (it arrived), `error`, `timeout` (1.5 s; the latest text is used) or `done` (the recognizer had already finished).
+  - **At the end**, one `mclaude.voice.press` record in the trace, with `mclaude.origin` = `phone`. Body (JSON): the timeline, the text sent, the transcript it came from (the sent text can start with a staged skill command), and the longest result seen. Attributes: `mclaude.voice.outcome` (`sent`, `truncated`, `cancelled` or `empty`), `mclaude.voice.sent_words`, `mclaude.voice.longest_words`, `mclaude.voice.results` (result count) and `mclaude.voice.finalize`. Every press is exported, not sampled: presses are rare, and each is the evidence.
+  - **Rule `voice_truncated`:** the transcript sent has fewer than 80% of the words of the longest result seen during the press, and that result had at least 5 words. The outcome is then `truncated`, and one `mclaude.rule.broken` record (WARN) with the same body goes in the same trace, at most one per minute.
+  - Counter `mclaude.voice.presses`, split by `outcome`, written like `mclaude.composer.sends`.
+- **Watch messages:** the watch can't reach the collector, so its evidence rides along with each `reply` it sends (docs/plan-watch-app.md → Relay): the pieces watchOS's text input returned, each with its type and text, how long the input was open, the watch app's build and the watchOS version.
+  - The iPhone app logs one `mclaude.watch.reply` record per `reply`, with `mclaude.origin` = `watch` and the session ID. Body (JSON): the pieces, the text it received, the text it sent to the server (trimmed), the open time, the watch build and watchOS version, and the error if the send failed. Attributes: `mclaude.watch.pieces` (count; -1 when the watch sent no `input`, i.e. an older watch app), `mclaude.watch.received_words`, `mclaude.watch.sent_words` and `mclaude.watch.outcome` (`ok`, `failed` or `empty`).
+  - Counter `mclaude.watch.replies`, split by `outcome`.
+- **Which step cut it:**
+  - Phone: the longest result is complete but the sent text isn't → the app's handling of the recognizer. The longest result is already short → the recognizer.
+  - Watch: the pieces are already short → watchOS's text input. The pieces are complete but the received or sent text is short → the watch app or the iPhone relay.
+  - The sent text is complete but Claude's transcript shows less → the server.
+
 ## System map (phase 2)
 
 Richard, 2026-11-08: "implement the system map/visual obs layer", covering phone, Mac, server and Claude. It's the human's live view of the whole system. Claude keeps reading the data with SQL.
@@ -417,7 +436,7 @@ Claude queries ClickHouse with SQL through `mclaude-obs/query.sh`, which is read
 
 ## Scope
 
-**In:** everything above: the pipeline, the app exporter and outbox, crash records, the composer probe, the transcript alignment probe, the blank screen probe, the system map with its feeds (phone vitals and stalls, server and Claude Code instrumentation, Mac host metrics) and the Obs API, and the Ops session (dispatcher, Finding cards, Ops API, push).
+**In:** everything above: the pipeline, the app exporter and outbox, crash records, the composer probe, the transcript alignment probe, the blank screen probe, the voice input records, the system map with its feeds (phone vitals and stalls, server and Claude Code instrumentation, Mac host metrics) and the Obs API, and the Ops session (dispatcher, Finding cards, Ops API, push).
 
 **Out** (see `docs/plan-observability-later.md`):
 - the obs service's story builder and cross-layer detectors

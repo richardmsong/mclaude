@@ -17,7 +17,7 @@ struct SessionDetailView: View {
     @State private var otherChosen: Set<Int> = []
     @State private var sending: String?
     @State private var failed = false
-    /// A Talk message that failed to send, offered again by Type.
+    /// A message that failed to send, offered again as a suggestion by Compose.
     @State private var retryText: String?
     /// The newest turn, loaded whole from history when Claude isn't working.
     @State private var latestTurn: HistoryTurn?
@@ -115,14 +115,11 @@ struct SessionDetailView: View {
                     .disabled(sending != nil)
                 }
                 if !questionPending {
-                    Button(action: typeReply) { Image(systemName: "keyboard").foregroundStyle(.white) }
-                        .accessibilityLabel("Type")
-                        .disabled(sending != nil)
-                    Button(action: talk) {
-                        if sending == "talk" { ProgressView() } else { Image(systemName: "mic.fill").foregroundStyle(.white) }
+                    Button(action: compose) {
+                        if sending == "compose" { ProgressView() } else { Image(systemName: "mic.fill").foregroundStyle(.white) }
                     }
                     .tint(WatchTheme.clay)
-                    .accessibilityLabel("Talk")
+                    .accessibilityLabel("Compose")
                     .disabled(sending != nil)
                 }
             }
@@ -216,17 +213,6 @@ struct SessionDetailView: View {
         }
     }
 
-    /// Type: the watch's text input (keyboard, Scribble or dictation), sent as a reply. A Talk
-    /// message that failed is offered as a suggestion.
-    private func typeReply() {
-        let suggestions = retryText.map { [$0] } ?? []
-        _ = Dictation.present(typing: true, suggestions: suggestions) { text in
-            let message = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !message.isEmpty else { return }
-            send("reply", extra: ["text": message], spinner: "talk", onSuccess: { retryText = nil })
-        }
-    }
-
     private func actionButton(_ title: String, action: String, primary: Bool, enabled: Bool = true,
                               extra: @escaping () -> [String: Any] = { [:] }) -> some View {
         Button {
@@ -244,16 +230,31 @@ struct SessionDetailView: View {
         .disabled(!enabled || sending != nil)
     }
 
-    /// Talk: Apple's dictation on the watch, sent as soon as you tap Done. If dictation can't be
-    /// opened directly, the text input opens instead.
-    private func talk() {
-        let shown = Dictation.present { text in
+    /// Compose: the watch's system text input (dictation, keyboard or Scribble), sent as a reply
+    /// when you tap Done. A message that failed to send is offered as a suggestion.
+    private func compose() {
+        let suggestions = retryText.map { [$0] } ?? []
+        let opened = Date()
+        let shown = Dictation.present(suggestions: suggestions) { text, pieces in
             let message = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !message.isEmpty else { return }
-            send("reply", extra: ["text": message], spinner: "talk",
+            // What watchOS returned rides along for the iPhone's telemetry (docs/plan-observability.md → Voice input).
+            let info = Bundle.main.infoDictionary ?? [:]
+            #if os(watchOS)
+            let watchOS = WKInterfaceDevice.current().systemVersion
+            #else
+            let watchOS = "?"
+            #endif
+            let input: [String: Any] = [
+                "pieces": pieces,
+                "openMs": Int(Date().timeIntervalSince(opened) * 1000),
+                "watchBuild": info["CFBundleVersion"] as? String ?? "?",
+                "watchOS": watchOS,
+            ]
+            send("reply", extra: ["text": message, "input": input], spinner: "compose",
                  onSuccess: { retryText = nil }, onFailure: { retryText = message })
         }
-        if !shown { typeReply() }
+        if !shown { haptic(success: false) }
     }
 
     private func send(_ action: String, extra: [String: Any], spinner: String? = nil,

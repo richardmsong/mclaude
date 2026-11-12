@@ -16,6 +16,8 @@ final class SpeechRecognizer {
     private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private var finalizationContinuation: CheckedContinuation<String, Never>?
     private var tapInstalled = false
+    /// How waiting for the closing result ended, for telemetry (VoiceProbe).
+    private var finalizeHow = "done"
 
     func requestPermission() async -> Bool {
         let speechStatus = await withCheckedContinuation { cont in
@@ -115,17 +117,25 @@ final class SpeechRecognizer {
             guard let self else { return }
             if let result {
                 self.transcript = result.bestTranscription.formattedString
+                let segments = result.bestTranscription.segments
+                VoiceProbe.shared.result(text: self.transcript, isFinal: result.isFinal,   // telemetry
+                                         utteranceEnd: result.speechRecognitionMetadata != nil,
+                                         segments: segments.count, firstTimestamp: segments.first?.timestamp)
                 if result.isFinal {
+                    if self.finalizationContinuation != nil { self.finalizeHow = "final" }
                     self.finalizationContinuation?.resume(returning: self.transcript)
                     self.finalizationContinuation = nil
                 }
             }
-            if error != nil {
+            if let error {
+                VoiceProbe.shared.error(error)   // telemetry
+                if self.finalizationContinuation != nil { self.finalizeHow = "error" }
                 self.finalizationContinuation?.resume(returning: self.transcript)
                 self.finalizationContinuation = nil
             }
         }
         isRecording = true
+        VoiceProbe.shared.pressStarted()   // telemetry
     }
 
     func stopRecording() {
@@ -149,6 +159,7 @@ final class SpeechRecognizer {
     /// Times out after 1.5s and returns whatever transcript exists.
     func waitForFinalTranscript() async -> String {
         let result = await withCheckedContinuation { (cont: CheckedContinuation<String, Never>) in
+            finalizeHow = "done"
             if recognitionTask == nil || recognitionTask?.state == .completed {
                 cont.resume(returning: transcript)
                 return
@@ -159,6 +170,7 @@ final class SpeechRecognizer {
                 try? await Task.sleep(for: .milliseconds(1500))
                 if let pending = self.finalizationContinuation {
                     self.finalizationContinuation = nil
+                    self.finalizeHow = "timeout"
                     pending.resume(returning: self.transcript)
                 }
             }
@@ -166,6 +178,7 @@ final class SpeechRecognizer {
         recognitionTask?.finish()
         recognitionTask = nil
         isFinalizing = false
+        VoiceProbe.shared.finalized(finalizeHow, text: result)   // telemetry
         return result
     }
 }
