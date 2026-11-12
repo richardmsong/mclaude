@@ -14,7 +14,7 @@ final class TranscriptProbe {
 
     enum Ring: String, CaseIterable {
         case wideRows = "wide_rows", drawer, keyboard, scrolls, scrollX = "scroll_x", viewport, loads, connection
-        case rows, context, scene
+        case rows, context, scene, offsets
     }
 
     private var rings: [Ring: [[String: Any]]] = [:]
@@ -142,7 +142,7 @@ final class TranscriptProbe {
     /// Sessions whose events have loaded successfully at least once.
     private var loadedSessions: Set<String> = []
     private var blankCheck: DispatchWorkItem?
-    private var blankEpisode: (span: Telemetry.Span, since: Date, reported: Bool, kind: String, scrollAtBlank: Any)?
+    private var blankEpisode: (span: Telemetry.Span, since: Date, reported: Bool, kind: String, scrollAtBlank: Any, stacksAtBlank: Any)?
     /// Last report per blank kind: a slow first load must not use up the report for a rendering
     /// blank right after it (docs/plan-observability.md → Blank screen probe, Ops F-8).
     private var lastBlankReport: [String: Date] = [:]
@@ -189,6 +189,32 @@ final class TranscriptProbe {
 
     /// The transcript's bottom sentinel came on or went off screen.
     func bottomSentinel(_ visible: Bool) { bottomSentinelVisible = visible }
+
+    // MARK: - Stack frames and offsets (blank evidence, Ops F-37)
+
+    /// Where the lazy history stack and the normally laid-out newest rows sit, in the scroll view's
+    /// visible coordinates (0 = the top of the visible area). Ops F-37: a blank while scrolling
+    /// mid-history, with no lazy row built for the visible area; this tells whether the stack
+    /// itself covered the screen.
+    private var lazyStackFrame: CGRect?
+    private var tailStackFrame: CGRect?
+    func stackFrame(lazy: Bool, _ frame: CGRect) {
+        if lazy { lazyStackFrame = frame } else { tailStackFrame = frame }
+    }
+    private var stackFrames: [String: Any] {
+        func d(_ r: CGRect?) -> Any { r.map { ["min_y": Double($0.minY), "height": Double($0.height)] } ?? "none" }
+        return ["lazy_stack": d(lazyStackFrame), "tail_stack": d(tailStackFrame)]
+    }
+
+    /// The scroll offset over time (the `offsets` ring): at most one entry per 150 ms, plus any
+    /// change over 400 pt, so a blank report shows how the reader got there.
+    private var lastOffsetNote: (at: Date, y: CGFloat)?
+    func scrollOffset(_ y: CGFloat, contentHeight: CGFloat, visibleHeight: CGFloat) {
+        let now = Date()
+        if let last = lastOffsetNote, now.timeIntervalSince(last.at) < 0.15, abs(y - last.y) < 400 { return }
+        lastOffsetNote = (now, y)
+        note(.offsets, ["offset_y": Double(y), "content_height": Double(contentHeight), "visible_height": Double(visibleHeight)])
+    }
 
     /// Whether the transcript's UIScrollView shows the end of its content (within `slack` points;
     /// the sentinel sits 9pt above the end). The sentinel's geometry can stay "off screen" after the
@@ -267,6 +293,7 @@ final class TranscriptProbe {
                     "duration_s": seconds, "reported": ep.reported,
                     "scroll_view_at_blank": ep.scrollAtBlank,
                     "scroll_view_at_unblank": Self.scrollState(viewportWidth: viewport?.width),
+                    "stacks_at_blank": ep.stacksAtBlank, "stacks_at_unblank": stackFrames,
                 ]
                 for ring in Ring.allCases { body["recent_\(ring.rawValue)"] = rings[ring] ?? [] }
                 Telemetry.shared.log("mclaude.transcript.unblanked", body: Telemetry.json(body),
@@ -286,7 +313,7 @@ final class TranscriptProbe {
                                               attributes: ["mclaude.session_id": sessionId, "kind": kind])
         let report = Date().timeIntervalSince(lastBlankReport[kind] ?? .distantPast) > 120
         let scrollState = Self.scrollState(viewportWidth: viewport?.width)
-        blankEpisode = (span, Date(), report, kind, scrollState)
+        blankEpisode = (span, Date(), report, kind, scrollState, stackFrames)
         guard report else { return }
         lastBlankReport[kind] = Date()
 
@@ -299,6 +326,7 @@ final class TranscriptProbe {
             "bottom_sentinel_visible": bottomSentinelVisible,
         ]
         body["scroll_view"] = scrollState
+        body["stacks"] = stackFrames
         for ring in Ring.allCases { body["recent_\(ring.rawValue)"] = rings[ring] ?? [] }
         let ctx = span.context
         let capturedAt = ISO8601DateFormatter.withFraction.string(from: Date())   // drawn synchronously below
