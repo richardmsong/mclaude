@@ -154,6 +154,22 @@ final class WatchStore: NSObject {
         }
     }
 
+    // MARK: - Talk (docs/plan-watch-app.md → Talk)
+
+    var phoneReachable: Bool { activated && WCSession.default.isReachable }
+
+    /// A talk request (chunk, send, cancel) to the iPhone app; nil when unreachable or no reply in time.
+    func talkRequest(_ message: [String: Any], timeout: TimeInterval) async -> [String: Any]? {
+        await request(message, timeout: timeout)
+    }
+
+    /// Applies the fresh snapshot a talk send replies with.
+    func applyReplySnapshot(_ reply: [String: Any]) {
+        guard let data = reply[WatchSnapshot.messageKey] as? Data, let snap = WatchSnapshot.decode(data) else { return }
+        apply(snap, data: data)
+        linkProblem = nil
+    }
+
     // MARK: - New session (docs/plan-watch-app.md → New session)
 
     struct Project: Identifiable, Equatable {

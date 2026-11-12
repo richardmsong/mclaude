@@ -28,6 +28,13 @@ private func extractWSToken(from request: Request) -> String? {
     return nil
 }
 
+/// A JSON reply for the talk routes.
+private func talkJSON(_ status: HTTPResponse.Status, _ object: [String: Any]) -> Response {
+    let data = (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8)
+    return Response(status: status, headers: [.contentType: "application/json"],
+                    body: .init(byteBuffer: .init(data: data)))
+}
+
 /// POST /videos size cap.
 let videoUploadLimit = 500 * 1024 * 1024
 
@@ -352,6 +359,70 @@ func buildRouter(monitor: SessionManager, broadcaster: WSBroadcaster, sessionSto
             headers: [.contentType: "application/json"],
             body: .init(byteBuffer: .init(string: result))
         )
+    }
+
+    // Watch Talk: voice from the watch, transcribed here (docs/plan-watch-app.md → Server → Talk).
+    // Same ownership rule as /input; k8s sessions can't take talks (501).
+    let talks = VoiceTalks.live(monitor: capturedMonitor)
+    @Sendable func talkIds(_ context: BasicWebSocketRequestContext) -> (id: String, talk: String)? {
+        guard let id = context.parameters.get("id"), let talk = context.parameters.get("talkId"),
+              !talk.isEmpty, talk.count <= 100 else { return nil }
+        return (id, talk)
+    }
+    /// Auth, ownership and the session's existence; nil = go on, else the reply.
+    @Sendable func talkCheck(_ request: Request, id: String) async -> Response? {
+        guard let userId = await requireAuth(request: request) else { return unauthorized }
+        if userId != "owner" {
+            guard await capturedStore!.userOwns(sessionId: id, userId: userId) else {
+                return talkJSON(.notFound, ["error": "not found"])
+            }
+        }
+        if id.hasPrefix("k8s-") { return talkJSON(.notImplemented, ["error": "unsupported"]) }
+        guard await capturedMonitor.getSession(id: id) != nil else { return talkJSON(.notFound, ["error": "not found"]) }
+        return nil
+    }
+
+    router.post("/sessions/:id/talk/:talkId/audio") { request, context in
+        guard let (id, talk) = talkIds(context) else { return Response(status: .badRequest) }
+        if let reply = await talkCheck(request, id: id) { return reply }
+        guard let seq = request.uri.queryParameters["seq"].flatMap({ Int(String($0)) }), seq >= 0 else {
+            return talkJSON(.badRequest, ["error": "seq required"])
+        }
+        let body: ByteBuffer
+        do { body = try await request.body.collect(upTo: talkMaxChunkBytes) } catch {
+            return talkJSON(.contentTooLarge, ["error": "chunk too large"])
+        }
+        switch await talks.audio(session: id, talk: talk, seq: seq, bytes: Data(buffer: body)) {
+        case .ok(let text, let through): return talkJSON(.ok, ["text": text, "through": through])
+        case .closed: return talkJSON(.conflict, ["error": "closed"])
+        case .tooLarge: return talkJSON(.contentTooLarge, ["error": "talk too long"])
+        case .unsupported: return talkJSON(.notImplemented, ["error": "unsupported"])
+        }
+    }
+
+    router.post("/sessions/:id/talk/:talkId/send") { request, context in
+        guard let (id, talk) = talkIds(context) else { return Response(status: .badRequest) }
+        if let reply = await talkCheck(request, id: id) { return reply }
+        struct SendBody: Decodable { let chunks: Int }
+        let body = try await request.body.collect(upTo: 65_536)
+        guard let parsed = try? JSONDecoder().decode(SendBody.self, from: body),
+              parsed.chunks >= 0, parsed.chunks <= 100_000 else {
+            return talkJSON(.badRequest, ["error": "chunks required"])
+        }
+        switch await talks.send(session: id, talk: talk, chunks: parsed.chunks) {
+        case .ok(let result): return talkJSON(.ok, result.json)
+        case .missing(let seqs): return talkJSON(.conflict, ["missing": seqs])
+        case .closed: return talkJSON(.conflict, ["error": "cancelled"])
+        case .failed: return talkJSON(.internalServerError, ["error": "failed"])
+        case .unsupported: return talkJSON(.notImplemented, ["error": "unsupported"])
+        }
+    }
+
+    router.delete("/sessions/:id/talk/:talkId") { request, context in
+        guard let (id, talk) = talkIds(context) else { return Response(status: .badRequest) }
+        if let reply = await talkCheck(request, id: id) { return reply }
+        await talks.cancel(session: id, talk: talk)
+        return talkJSON(.ok, [:])
     }
 
     // Answer a pending AskUserQuestion: {"answers": {"<question text>": "<answer>"}}

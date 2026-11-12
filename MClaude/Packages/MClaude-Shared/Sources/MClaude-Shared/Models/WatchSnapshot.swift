@@ -31,6 +31,10 @@ public struct WatchSnapshot: Codable, Sendable, Equatable {
     /// New session (docs/plan-watch-app.md → Relay → Projects, Create).
     public static let requestProjects = "projects"
     public static let requestCreate = "create"
+    /// Watch Talk (docs/plan-watch-app.md → Relay → Talk): audio chunks, send and cancel.
+    public static let requestTalkChunk = "talkChunk"
+    public static let requestTalkSend = "talkSend"
+    public static let requestTalkCancel = "talkCancel"
 
     private static let encoder: JSONEncoder = {
         let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; return e

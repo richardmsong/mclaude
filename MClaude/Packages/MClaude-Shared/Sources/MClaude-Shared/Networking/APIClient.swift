@@ -174,6 +174,39 @@ public struct APIClient: Sendable {
         }
     }
 
+    // MARK: - Watch Talk (docs/plan-watch-app.md → Server → Talk)
+
+    /// One audio chunk of a talk. Returns the HTTP status and body (`{"text","through"}` on 200).
+    public func talkAudio(sessionId: String, talkId: String, seq: Int, audio: Data) async throws -> (status: Int, data: Data) {
+        var components = URLComponents(url: config.baseURL.appendingPathComponent("sessions/\(sessionId)/talk/\(talkId)/audio"),
+                                       resolvingAgainstBaseURL: false)!
+        components.queryItems = [URLQueryItem(name: "seq", value: String(seq))]
+        var request = authedRequest(url: components.url!, method: "POST")
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        request.httpBody = audio
+        let (data, response) = try await observedData(for: request)
+        return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
+    }
+
+    /// Finish a talk and send its transcript. Returns the HTTP status and body
+    /// (`{"text","status","queueId"?}` on 200, `{"missing":[…]}` on 409).
+    public func talkSend(sessionId: String, talkId: String, chunks: Int) async throws -> (status: Int, data: Data) {
+        let url = config.baseURL.appendingPathComponent("sessions/\(sessionId)/talk/\(talkId)/send")
+        var request = authedRequest(url: url, method: "POST")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["chunks": chunks])
+        request.timeoutInterval = 20
+        let (data, response) = try await observedData(for: request)
+        return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
+    }
+
+    /// Discard a talk.
+    public func talkCancel(sessionId: String, talkId: String) async throws {
+        let url = config.baseURL.appendingPathComponent("sessions/\(sessionId)/talk/\(talkId)")
+        let request = authedRequest(url: url, method: "DELETE")
+        _ = try await observedData(for: request)
+    }
+
     /// Replace the text of a queued message. Throws `APIError.http(404)` if it was already delivered.
     public func editQueued(sessionId: String, queueId: String, text: String) async throws {
         let url = config.baseURL.appendingPathComponent("sessions/\(sessionId)/queue/\(queueId)")

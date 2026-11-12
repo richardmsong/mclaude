@@ -230,6 +230,10 @@ let healthTask = Task {
     }
 }
 
+// Watch Talk: install the speech model now if it's missing, so the first talk doesn't wait for it
+// (docs/plan-watch-app.md → Server → Talk).
+Task { _ = await SpeechModel.shared.locale() }
+
 // Build single router for HTTP + WebSocket
 let router = buildRouter(monitor: monitor, broadcaster: broadcaster, sessionStore: sessionStore, k8s: k8sManager, push: pushNotifier)
 

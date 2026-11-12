@@ -26,6 +26,8 @@ struct SessionDetailView: View {
     @State private var pendingAfterTurn = 0
     /// Keep the newest line in view (scrolling up pauses it, watchOS 11+).
     @State private var following = true
+    /// The Talk screen's recording, while it's open.
+    @State private var talk: TalkModel?
 
     private var session: WatchSession? { store.session(sessionId) }
 
@@ -116,14 +118,40 @@ struct SessionDetailView: View {
                 }
                 if !questionPending {
                     Button(action: compose) {
-                        if sending == "compose" { ProgressView() } else { Image(systemName: "mic.fill").foregroundStyle(.white) }
+                        if sending == "compose" { ProgressView() } else { Image(systemName: "keyboard").foregroundStyle(.white) }
+                    }
+                    .tint(.gray)
+                    .accessibilityLabel("Compose")
+                    .disabled(sending != nil)
+                    Button { talk = TalkModel(sessionId: sessionId, store: store) } label: {
+                        Image(systemName: "mic.fill").foregroundStyle(.white)
                     }
                     .tint(WatchTheme.clay)
-                    .accessibilityLabel("Compose")
+                    .accessibilityLabel("Talk")
                     .disabled(sending != nil)
                 }
             }
         }
+        .fullScreenCover(isPresented: Binding(get: { talk != nil }, set: { if !$0 { talk = nil } })) {
+            if let talk {
+                NavigationStack {
+                    TalkView(model: talk, onSent: talkSent, onFailed: { text in
+                        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !t.isEmpty { retryText = t }
+                    })
+                }
+            }
+        }
+    }
+
+    /// A talk was sent: like Compose, a prompt that went straight to Claude clears the screen to
+    /// it; a queued one shows in the queue (from the reply's snapshot).
+    private func talkSent(_ text: String, _ status: String) {
+        retryText = nil
+        guard status == "sent" else { return }
+        pendingAfterTurn = store.live[sessionId]?.turn ?? 0
+        pendingPrompt = text
+        latestTurn = nil
     }
 
     // MARK: - Header
