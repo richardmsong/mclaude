@@ -650,6 +650,7 @@ struct InputBarView: View {
                                 speech.stopRecording()
                                 let wasCancelled = draggedOff
                                 draggedOff = false
+                                if wasCancelled && wasRecording { VoiceProbe.shared.cancelled() }   // telemetry
                                 if wasCancelled || !wasRecording { return }
                                 Task {
                                     let final = await speech.waitForFinalTranscript()
@@ -666,6 +667,7 @@ struct InputBarView: View {
                                     } else if !message.isEmpty {
                                         onVoiceSend(message)
                                     }
+                                    VoiceProbe.shared.sent(message, transcript: final)   // telemetry
                                     speech.transcript = ""
                                 }
                             }
@@ -678,6 +680,7 @@ struct InputBarView: View {
                             guard pressStarted else { return }
                             pressStarted = false
                             draggedOff = false
+                            if speech.isRecording { VoiceProbe.shared.cancelled() }   // telemetry
                             speech.stopRecording()
                             speech.transcript = ""
                         }

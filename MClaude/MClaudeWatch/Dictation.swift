@@ -3,20 +3,27 @@ import Foundation
 import WatchKit
 #endif
 
-/// Apple's dictation on the watch (docs/plan-watch-app.md → Talk). SwiftUI has no way to open it
-/// directly on watchOS; WatchKit's text input controller with no suggestions goes straight to it.
+/// The watch's system text input (docs/plan-watch-app.md → Compose). Current watchOS always shows
+/// its picker (dictation, keyboard, Scribble); SwiftUI has no way to open it on watchOS, so this
+/// uses WatchKit's text input controller.
 enum Dictation {
-    /// Open dictation (or, with `typing`, the text input with the keyboard and Scribble). `done` gets
-    /// the text, or nil when cancelled. Returns false if it couldn't be shown.
+    /// Open the text input, with `suggestions` at the top. `done` gets the text (nil when cancelled)
+    /// and what watchOS returned, piece by piece, for telemetry (docs/plan-observability.md → Voice
+    /// input). Returns false if it couldn't be shown.
     @MainActor
-    static func present(typing: Bool = false, suggestions: [String] = [], _ done: @escaping (String?) -> Void) -> Bool {
+    static func present(suggestions: [String] = [], _ done: @escaping (String?, [[String: Any]]) -> Void) -> Bool {
         #if os(watchOS)
         let app = WKApplication.shared()
         guard let controller = app.visibleInterfaceController ?? app.rootInterfaceController else { return false }
-        // No suggestions goes straight to dictation; an empty list shows the input choices.
-        controller.presentTextInputController(withSuggestions: typing ? suggestions : nil, allowedInputMode: .plain) { results in
+        controller.presentTextInputController(withSuggestions: suggestions, allowedInputMode: .plain) { results in
             let text = (results ?? []).compactMap { $0 as? String }.joined(separator: " ")
-            DispatchQueue.main.async { done(results == nil ? nil : text) }
+            let pieces: [[String: Any]] = (results ?? []).map { piece in
+                let type = piece is String ? "string"
+                    : piece is NSAttributedString ? "attributed" : String(describing: Swift.type(of: piece))
+                let pieceText = (piece as? String) ?? (piece as? NSAttributedString)?.string ?? String(describing: piece)
+                return ["type": type, "text": pieceText]
+            }
+            DispatchQueue.main.async { done(results == nil ? nil : text, pieces) }
         }
         return true
         #else
