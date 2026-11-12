@@ -36,6 +36,10 @@ struct ConversationView: View {
     var onDeleteQueued: ((QueuedMessage) -> Void)?
     /// Interrupt Claude's current step and deliver the whole queue now.
     var onFlushQueue: (() -> Void)?
+    /// Context full card (docs/design-claude-uplift.md → Context full): send `/compact`.
+    var onCompact: (() -> Void)?
+    /// Context full card, after a compaction didn't help: new session in this project.
+    var onNewSessionHere: (() -> Void)?
     /// Older history (docs/design-claude-uplift.md → History): fetch the next older page.
     var onLoadOlder: (() async -> Bool)?
     /// History is loaded back to the first event.
@@ -138,6 +142,11 @@ struct ConversationView: View {
             items.append((id: msg.id.uuidString, kind: .pending(msg)))
         }
 
+        // The conversation no longer fits: offer /compact (docs/design-claude-uplift.md → Context full)
+        if !sessionWorking, pendingMessages.isEmpty, let state = Self.contextFullState(events) {
+            items.append((id: "context-full", kind: .contextFull(state)))
+        }
+
         // A turn is running. Shown even when it has no visible output yet (e.g. Claude woke up
         // for a background-task notification), so queued messages have an obvious reason.
         if sessionWorking {
@@ -157,6 +166,7 @@ struct ConversationView: View {
         case event(SessionEvent)
         case pending(PendingMessage)
         case working
+        case contextFull(ContextFullState)
         case queue([QueuedMessage], delivered: [QueuedMessage])
         case agentGroup(toolUse: SessionEvent, subEvents: [SessionEvent])
         /// Folded tool calls / results / narration (never nested).
@@ -437,6 +447,7 @@ struct ConversationView: View {
         case .event(let e): "event:\(e.type)"
         case .pending: "pending"
         case .working: "working"
+        case .contextFull: "context_full"
         case .queue: "queue"
         case .agentGroup: "agent_group"
         case .workGroup: "work_group"
@@ -467,6 +478,10 @@ struct ConversationView: View {
             pendingBubble(msg)
         case .working:
             WorkingIndicatorRow(compacting: sessionCompacting)
+        case .contextFull(let state):
+            ContextFullCard(state: state,
+                            onCompact: { onCompact?() },
+                            onNewSession: { onNewSessionHere?() })
         case .queue(let queued, let delivered):
             QueueGroupView(items: queued, delivered: delivered,
                            onEdit: { item, text in onEditQueued?(item, text) },
@@ -1559,6 +1574,32 @@ struct ConversationView: View {
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
         .accessibilityHint("Shows the summary Claude kept")
+    }
+
+    /// Context full (docs/design-claude-uplift.md → Context full): the newest output, skipping
+    /// user messages and turn rows, is the CLI's "Prompt is too long" (or a failed compaction).
+    /// `.compactFailed` when that stretch of errors, user messages and turn rows holds a `/compact`.
+    static func contextFullState(_ events: [SessionEvent]) -> ContextFullState? {
+        var full = false, triedCompact = false
+        scan: for e in events.reversed() where e.subagentInfo == nil {
+            switch e.type {
+            case .user:
+                let t = (e.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if t == "/compact" || t.hasPrefix("/compact ") { triedCompact = true }
+            case .system where e.durationMs != nil:
+                continue
+            case .text where e.model == "<synthetic>" && isContextFullError(e.text):
+                full = true
+            default:
+                break scan
+            }
+        }
+        return full ? (triedCompact ? .compactFailed : .full) : nil
+    }
+
+    private static func isContextFullError(_ text: String?) -> Bool {
+        let t = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.hasPrefix("Prompt is too long") || t.hasPrefix("Error during compaction")
     }
 
     static func compactionLabel(_ event: SessionEvent) -> String {
@@ -2701,6 +2742,52 @@ private struct PendingPhotoStrip: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(images.count == 1 ? "1 photo, sending" : "\(images.count) photos, sending")
+    }
+}
+
+enum ContextFullState { case full, compactFailed }
+
+/// Bottom-of-transcript card when the conversation no longer fits (docs/design-claude-uplift.md →
+/// Context full): Compact conversation, or New session once compacting didn't help.
+private struct ContextFullCard: View {
+    let state: ContextFullState
+    let onCompact: () -> Void
+    let onNewSession: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 7) {
+                Image(systemName: "gauge.with.dots.needle.100percent")
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(Theme.danger)
+                Text("Context is full")
+                    .font(.claudeUISemibold)
+                    .foregroundStyle(Theme.textPrimary)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+            Text(state == .full
+                 ? "Claude can't take more messages in this conversation. Compacting summarizes it so you can keep going."
+                 : "Compacting didn't free enough room. Start a new session in this project and tell Claude where you left off.")
+                .font(.claudeCaption)
+                .foregroundStyle(Theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                if state == .full {
+                    Button("Compact conversation", action: onCompact)
+                        .buttonStyle(ClayCapsuleButtonStyle())
+                } else {
+                    Button("New session", action: onNewSession)
+                        .buttonStyle(ClayCapsuleButtonStyle())
+                    Button("Compact again", action: onCompact)
+                        .buttonStyle(SunkenCapsuleButtonStyle())
+                }
+            }
+            .padding(.top, 2)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .claudeCard(padding: 14)
+        .padding(.vertical, 8)
     }
 }
 

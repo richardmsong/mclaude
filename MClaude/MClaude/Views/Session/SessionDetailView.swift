@@ -81,6 +81,12 @@ struct SessionDetailView: View {
                             }
                         }
                     },
+                    onCompact: {
+                        Task { await viewModel.send(client: appState.client, id: sessionId, text: "/compact") }
+                    },
+                    onNewSessionHere: {
+                        if let cwd = session?.cwd, let onNewSessionInProject { onNewSessionInProject(cwd) } else { onNewSession() }
+                    },
                     onLoadOlder: { await appState.loadOlderEvents(sessionId: sessionId) },
                     historyComplete: appState.historyComplete.contains(sessionId),
                     focusFinding: appState.findingFocus.flatMap { $0.sessionId == sessionId ? $0 : nil },
