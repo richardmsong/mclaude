@@ -2646,7 +2646,7 @@ private struct WorkingIndicatorRow: View {
 /// expand/collapse and edit-sheet state so toggling it never re-evaluates ConversationView.body.
 private struct QueueGroupView: View {
     let items: [QueuedMessage]
-    /// Already handed to Claude: below the queued ones, muted, no actions.
+    /// Already handed to Claude: above the queued ones, muted, no actions.
     let delivered: [QueuedMessage]
     let onEdit: (QueuedMessage, String) -> Void
     let onDelete: (QueuedMessage) -> Void
@@ -2659,13 +2659,14 @@ private struct QueueGroupView: View {
         VStack(alignment: .trailing, spacing: 8) {
             header
             if expanded {
+                // Delivered first: they were sent before anything still queued
+                ForEach(delivered) { item in      // server queue ids, kept on delivery
+                    QueuedItemBubble(item: item, delivered: true, onEdit: {}, onDelete: {})
+                }
                 ForEach(items) { item in          // stable: server queue ids
                     QueuedItemBubble(item: item,
                                      onEdit: { editing = item },
                                      onDelete: { onDelete(item) })
-                }
-                ForEach(delivered) { item in      // server queue ids, kept on delivery
-                    QueuedItemBubble(item: item, delivered: true, onEdit: {}, onDelete: {})
                 }
             }
             footer
