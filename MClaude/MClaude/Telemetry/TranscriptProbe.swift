@@ -96,6 +96,11 @@ final class TranscriptProbe {
         let cap = ring == .rows ? 80 : ringCap   // row on/off changes come in bursts
         if list.count > cap { list.removeFirst(list.count - cap) }
         rings[ring] = list
+        // The app's own scrolls, so the jump probe can tell them from jumps nobody asked for
+        if ring == .scrolls, let source = entry["source"] as? String,
+           source != "past_end", source != "overscroll_skipped" {
+            lastAppScrollAt = Date()
+        }
         // A successful load: from then on, zero events in that session means an empty chat. Kept
         // per session, because a cached load can finish before the view switches sessions.
         if ring == .loads, entry["event"] as? String == "load_end", entry["ok"] as? Bool == true,
@@ -183,6 +188,45 @@ final class TranscriptProbe {
 
     /// The transcript's bottom sentinel came on or went off screen.
     func bottomSentinel(_ visible: Bool) { bottomSentinelVisible = visible }
+
+    // MARK: - Scroll jump probe (docs/plan-observability.md → Scroll jump probe)
+
+    /// When the app last scrolled the transcript itself (any scrolls-ring entry but the
+    /// overscroll bookkeeping ones).
+    private(set) var lastAppScrollAt = Date.distantPast
+    private var lastJumpReport: [String: Date] = [:]
+
+    /// The transcript left the bottom or moved without the user (`kind`: left_bottom, moved).
+    /// At most one report per kind every 2 minutes.
+    func reportJump(kind: String, following: Bool, sentinelVisible: Bool, details: [String: Any] = [:]) {
+        guard !sessionId.isEmpty, UIApplication.shared.applicationState == .active,
+              Date().timeIntervalSince(lastJumpReport[kind] ?? .distantPast) > 120 else { return }
+        lastJumpReport[kind] = Date()
+        var body: [String: Any] = [
+            "session_id": sessionId, "event_count": eventCount, "kind": kind,
+            "since_session_open_s": Date().timeIntervalSince(sessionOpenedAt),
+            "since_app_scroll_s": min(Date().timeIntervalSince(lastAppScrollAt), 86_400),
+            "following": following, "bottom_sentinel_visible": sentinelVisible,
+            "visible_rows": visibleRowCount,
+        ]
+        body.merge(details) { _, new in new }
+        body["scroll_view"] = Self.scrollState(viewportWidth: viewport?.width)
+        for ring in Ring.allCases { body["recent_\(ring.rawValue)"] = rings[ring] ?? [] }
+        let span = Telemetry.shared.startSpan("transcript.jump", attributes: ["mclaude.session_id": sessionId, "kind": kind])
+        let ctx = span.context
+        let capturedAt = ISO8601DateFormatter.withFraction.string(from: Date())   // drawn synchronously below
+        Telemetry.shared.log("mclaude.rule.broken", body: Telemetry.json(body),
+                             attributes: ["rule": "transcript_jump", "mclaude.session_id": sessionId,
+                                          "event_count": eventCount, "kind": kind],
+                             in: ctx, severity: 13)
+        TelemetryScreenshot.capture { path in
+            Telemetry.shared.log("mclaude.rule.screenshot", body: path,
+                                 attributes: ["rule": "transcript_jump", "path": path ?? "",
+                                              "uploaded": path != nil, "captured_at": capturedAt],
+                                 in: ctx)
+        }
+        span.end()
+    }
 
     /// No row on screen in an open session. A session that loaded with no events (a new chat) has
     /// nothing to show, so it isn't blank (docs/plan-observability.md → Blank screen probe).

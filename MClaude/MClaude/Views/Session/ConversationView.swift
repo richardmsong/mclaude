@@ -73,6 +73,8 @@ struct ConversationView: View {
     @State private var thinkingCollapsed: Set<String> = []
     /// Whether the list is moving (or just stopped). A tap that stops a fling must not open a row.
     @State private var scrollMotion = ScrollMotion()
+    /// Scroll jump probe bookkeeping (telemetry; plain object, never re-renders the list).
+    @State private var jumpWatch = JumpWatch()
     /// The peer thread opened from a From/To card.
     @State private var peerThread: PeerThreadTarget?
     /// The Finding card briefly ringed after a jump. Reference type so the ring's fade re-renders
@@ -383,6 +385,19 @@ struct ConversationView: View {
         }
     }
 
+    /// Scroll jump probe, `left_bottom` (telemetry; docs/plan-observability.md → Scroll jump probe):
+    /// still following, the user isn't scrolling, and the bottom sentinel is still off screen 1s
+    /// after it went off. The pin's re-checks are done by 500ms, so they didn't get it back.
+    private func watchLeftBottom() {
+        jumpWatch.leftBottomCheck?.cancel()
+        jumpWatch.leftBottomCheck = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled, !sentinelVisible, isNearBottom, !userScrolling,
+                  !jumpWatch.awayOnPurpose else { return }
+            TranscriptProbe.shared.reportJump(kind: "left_bottom", following: isNearBottom, sentinelVisible: sentinelVisible)
+        }
+    }
+
     /// Where the lazy history ends and the normally laid-out newest rows begin: the last 40 to 59
     /// rows are laid out normally. The cut moves in steps of 20, so a row only crosses from one
     /// stack to the other (and is rebuilt) once per 20 new rows.
@@ -406,6 +421,7 @@ struct ConversationView: View {
         try? await Task.sleep(for: .milliseconds(60))   // after the rows (and any older page) are laid out
         guard !Task.isCancelled else { return }
         isNearBottom = false
+        jumpWatch.awayOnPurpose = true
         TranscriptProbe.shared.note(.scrolls, ["source": "finding_focus", "finding": focus.findingId])   // telemetry
         proxy.scrollTo(id, anchor: .topLeading)
         findingHighlight.ring(eventId: id, findingId: focus.findingId)
@@ -413,6 +429,7 @@ struct ConversationView: View {
         for delay in [120, 250, 500] {
             try? await Task.sleep(for: .milliseconds(delay))
             guard !Task.isCancelled, !userScrolling, !isNearBottom else { return }
+            TranscriptProbe.shared.note(.scrolls, ["source": "finding_reaim", "delay_ms": delay])   // telemetry
             proxy.scrollTo(id, anchor: .topLeading)
         }
     }
@@ -543,10 +560,13 @@ struct ConversationView: View {
                             TranscriptProbe.shared.bottomSentinel(visible)   // telemetry
                             if visible {
                                 isNearBottom = true
+                                jumpWatch.awayOnPurpose = false
                             } else if !Self.tracksScrollPhase || userScrolling {
                                 // New content pushing the bottom off screen must not stop
                                 // following; only a user scroll does (scroll phase, iOS 18+).
                                 isNearBottom = false
+                            } else {
+                                watchLeftBottom()   // telemetry: still following, bottom gone
                             }
                         }
                 }
@@ -600,6 +620,14 @@ struct ConversationView: View {
                     }
                 }
             }
+            .onAppear {
+                // Opened with events already in memory: no 0 → N change will come, so jump (and
+                // re-check) here. The bottom anchor alone lands short: the lazy history above the
+                // newest rows only has estimated heights (Weekly Errands, 2026-11-12). A finding
+                // focus lands on its card instead (task below).
+                guard !events.isEmpty, focusFinding == nil else { return }
+                pinToBottom(proxy, animated: false, reason: "open")
+            }
             .onChange(of: events.count) { old, _ in
                 // First load (0 → N): jump, don't animate across rows that were never laid out
                 if isNearBottom { pinToBottom(proxy, animated: old > 0, reason: old > 0 ? "events" : "first_load") }
@@ -624,6 +652,8 @@ struct ConversationView: View {
             }
             .modifier(UserScrollPhaseTracking(userScrolling: $userScrolling, scrollMotion: scrollMotion, onUserScrollStarted: {
                 historyGate.userHasScrolled = true
+                jumpWatch.awayOnPurpose = false   // the user took over
+                jumpWatch.leftBottomCheck?.cancel()
             }) {
                 // A user scroll ended: follow again only if they ended at the bottom
                 isNearBottom = sentinelVisible
@@ -644,9 +674,13 @@ struct ConversationView: View {
                 // A question just became pending: bring it into view if the user is at the bottom;
                 // otherwise the "Question waiting" pill offers a jump.
                 guard let newId, isNearBottom else { return }
+                jumpWatch.awayOnPurpose = true
                 TranscriptProbe.shared.note(.scrolls, ["source": "question"])   // telemetry
                 withAnimation { proxy.scrollTo(newId, anchor: .topLeading) }
             }
+            // Scroll jump probe, `moved` (telemetry; never changes the screen)
+            .modifier(JumpDetector(isMoving: { scrollMotion.moving },
+                                   following: { isNearBottom }, sentinelVisible: { sentinelVisible }))
             .overlay(alignment: .bottom) {
                 // Separate view so only the pill (not the whole timeline) re-renders when the
                 // bottom sentinel / question visibility flips; reading that state here caused a
@@ -655,6 +689,7 @@ struct ConversationView: View {
                                     isNearBottom: $isNearBottom,
                                     questionVisible: $pendingQuestionVisible) { id in
                     TranscriptProbe.shared.note(.scrolls, ["source": "question_pill"])   // telemetry
+                    jumpWatch.awayOnPurpose = true
                     withAnimation { proxy.scrollTo(id, anchor: .topLeading) }
                 }
             }
@@ -2522,6 +2557,60 @@ final class ScrollMotion {
     var stoppedAt = Date.distantPast
     /// Moving, or stopped within the last 0.35s: the tap that stops a fling lands in this window.
     var isSettling: Bool { moving || Date().timeIntervalSince(stoppedAt) < 0.35 }
+}
+
+/// Scroll jump probe state (telemetry). `awayOnPurpose`: the app scrolled away from the bottom
+/// itself (a pending question, a finding), so leaving the bottom isn't a jump until following
+/// resumes or the user scrolls.
+@MainActor
+final class JumpWatch {
+    var awayOnPurpose = false
+    var leftBottomCheck: Task<Void, Never>?
+}
+
+/// Scroll jump probe, `moved` (iOS 18+; docs/plan-observability.md → Scroll jump probe): the
+/// offset changes by more than 300pt in one step while the list isn't moving and the app hasn't
+/// scrolled in the last 0.8s, and bottom anchoring doesn't explain it (the change in content
+/// height + bottom inset − visible height, within 300pt). Only observes.
+private struct JumpDetector: ViewModifier {
+    let isMoving: () -> Bool
+    let following: () -> Bool
+    let sentinelVisible: () -> Bool
+
+    struct Geometry: Equatable {
+        var offsetY: CGFloat
+        var contentHeight: CGFloat
+        var containerHeight: CGFloat
+        var insetBottom: CGFloat
+        /// Bottom-anchored offset: where the offset sits when scrolled to the end.
+        var end: CGFloat { contentHeight + insetBottom - containerHeight }
+        var dict: [String: Double] {
+            ["offset_y": Double(offsetY), "content_height": Double(contentHeight),
+             "visible_height": Double(containerHeight), "inset_bottom": Double(insetBottom)]
+        }
+    }
+
+    static let threshold: CGFloat = 300
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.onScrollGeometryChange(for: Geometry.self) { g in
+                Geometry(offsetY: g.contentOffset.y.rounded(), contentHeight: g.contentSize.height.rounded(),
+                         containerHeight: g.containerSize.height.rounded(), insetBottom: g.contentInsets.bottom.rounded())
+            } action: { old, new in
+                let moved = new.offsetY - old.offsetY
+                guard abs(moved) > Self.threshold,
+                      abs(moved - (new.end - old.end)) > Self.threshold,
+                      old.contentHeight > old.containerHeight,   // not the first layout
+                      !isMoving(),
+                      Date().timeIntervalSince(TranscriptProbe.shared.lastAppScrollAt) > 0.8 else { return }
+                TranscriptProbe.shared.reportJump(kind: "moved", following: following(), sentinelVisible: sentinelVisible(),
+                                                  details: ["moved_pt": Double(moved), "before": old.dict, "after": new.dict])
+            }
+        } else {
+            content
+        }
+    }
 }
 
 private struct UserScrollPhaseTracking: ViewModifier {
