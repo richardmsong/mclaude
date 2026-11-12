@@ -6,6 +6,7 @@ enum WatchRoute: Hashable {
     case history(String)
     case historyTurn(String, String)
     case toolRun(String, [String], String)
+    case newSession
 }
 
 /// docs/plan-watch-app.md → Session list.
@@ -18,6 +19,18 @@ struct SessionListView: View {
         NavigationStack(path: $path) {
             content
                 .navigationTitle("MClaude")
+                .toolbar {
+                    if let snap = store.snapshot, snap.error != .signedOut {
+                        ToolbarItemGroup(placement: .bottomBar) {
+                            Spacer()
+                            NavigationLink(value: WatchRoute.newSession) {
+                                Image(systemName: "plus").foregroundStyle(.white)
+                            }
+                            .tint(WatchTheme.clay)
+                            .accessibilityLabel("New session")
+                        }
+                    }
+                }
                 .navigationDestination(for: WatchRoute.self) { route in
                     switch route {
                     case .session(let id): SessionDetailView(sessionId: id)
@@ -25,6 +38,7 @@ struct SessionListView: View {
                     case .history(let id): HistoryView(sessionId: id)
                     case .historyTurn(let id, let turn): HistoryTurnView(sessionId: id, turnId: turn)
                     case .toolRun(let id, let ids, let title): ToolRunView(sessionId: id, ids: ids, title: title)
+                    case .newSession: NewSessionView { id in path = [.session(id)] }
                     }
                 }
         }

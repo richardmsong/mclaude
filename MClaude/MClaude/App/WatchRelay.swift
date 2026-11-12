@@ -37,8 +37,9 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
         if type == WatchSnapshot.requestPrompts || type == WatchSnapshot.requestTurn || type == WatchSnapshot.requestTools {
             handleHistory(type!, message, replyHandler: replyHandler); return
         }
+        if type == WatchSnapshot.requestProjects { handleProjects(replyHandler: replyHandler); return }
         guard type == WatchSnapshot.requestRefresh || type == WatchSnapshot.requestAction
-                || type == WatchSnapshot.requestMarkRead else {
+                || type == WatchSnapshot.requestMarkRead || type == WatchSnapshot.requestCreate else {
             replyHandler([:]); return
         }
         // Keep running if iOS woke us in the background just for this request.
@@ -47,6 +48,9 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
             var reply: [String: Any] = [:]
             if type == WatchSnapshot.requestAction { reply["ok"] = await perform(message) }
             if type == WatchSnapshot.requestMarkRead { reply["ok"] = await markRead(message["id"] as? String) }
+            if type == WatchSnapshot.requestCreate {
+                if let id = await create(message["cwd"] as? String) { reply["id"] = id } else { reply["error"] = "server" }
+            }
             let snapshot = await buildSnapshot()
             let data = snapshot.encoded() ?? Data()
             reply[WatchSnapshot.messageKey] = data
@@ -147,6 +151,38 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
     private func endLiveTask() {
         if liveTask != .invalid { UIApplication.shared.endBackgroundTask(liveTask) }
         liveTask = .invalid
+    }
+
+    // MARK: - New session (docs/plan-watch-app.md → Relay → Projects, Create)
+
+    /// Recent projects, most recently used first (unknown last, then by name), at most 15.
+    private func handleProjects(replyHandler: @escaping ([String: Any]) -> Void) {
+        guard let client = client() else { replyHandler(["error": WatchSnapshot.Failure.signedOut.rawValue]); return }
+        let task = UIApplication.shared.beginBackgroundTask(withName: "watch-projects")
+        Task {
+            defer { if task != .invalid { UIApplication.shared.endBackgroundTask(task) } }
+            guard let projects = try? await client.fetchProjects() else { replyHandler(["error": "server"]); return }
+            let sorted = projects.sorted { a, b in
+                switch (a.lastUsed, b.lastUsed) {
+                case let (x?, y?) where x != y: return x > y
+                case (.some, nil): return true
+                case (nil, .some): return false
+                default: return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+                }
+            }
+            let rows: [[String: Any]] = sorted.prefix(15).map { p in
+                var row: [String: Any] = ["name": p.name, "path": p.path]
+                if let used = p.lastUsed { row["lastUsed"] = used.timeIntervalSince1970 }
+                return row
+            }
+            replyHandler(["projects": rows])
+        }
+    }
+
+    /// Creates a session in `cwd`; nil when it failed or the server returned no id.
+    private func create(_ cwd: String?) async -> String? {
+        guard let client = client(), let cwd, !cwd.isEmpty else { return nil }
+        return (try? await client.createSession(cwd: cwd)) ?? nil
     }
 
     // MARK: - Turns from history (docs/plan-watch-app.md → Relay → Turns from history)
