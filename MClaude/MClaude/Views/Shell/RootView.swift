@@ -118,6 +118,18 @@ struct RootView: View {
         }
         .background(Theme.bgPage.ignoresSafeArea())
         #if DEBUG
+        // Simulator check (Ops F-37): `-MClaudeLoadOlder N` loads N older-history pages for the open
+        // session 6s after launch (a long scrolled-through history, as on the phone).
+        .task {
+            let pages = UserDefaults.standard.integer(forKey: "MClaudeLoadOlder")
+            guard pages > 0 else { return }
+            try? await Task.sleep(for: .seconds(6))
+            if let id = selectedSessionId {
+                for _ in 0..<pages { _ = await appState.loadOlderEvents(sessionId: id); try? await Task.sleep(for: .milliseconds(400)) }
+            }
+        }
+        #endif
+        #if DEBUG
         // Simulator check (Ops F-35): `-MClaudeSwitchTo <id>` switches from the open session to
         // <id> and back through the drawer 4 times.
         .task {

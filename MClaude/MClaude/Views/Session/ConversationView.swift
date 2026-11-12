@@ -608,6 +608,9 @@ struct ConversationView: View {
                             .transcriptRowProbe(id: item.id, kind: Self.probeKind(item.kind))   // telemetry
                     }
                 }
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: {
+                    TranscriptProbe.shared.stackFrame(lazy: true, $0)   // telemetry (Ops F-37)
+                }
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(items[cut...], id: \.id) { item in
                         timelineRow(item, liveGroupId: liveIds.last)
@@ -635,6 +638,9 @@ struct ConversationView: View {
                                 watchLeftBottom(proxy)   // still following, bottom gone: get it back
                             }
                         }
+                }
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: {
+                    TranscriptProbe.shared.stackFrame(lazy: false, $0)   // telemetry (Ops F-37)
                 }
                 }
                 // The 16pt side padding is inside each row (above), not around the stack, so every
@@ -2812,6 +2818,8 @@ private struct JumpDetector: ViewModifier {
                          containerHeight: g.containerSize.height.rounded(), insetBottom: g.contentInsets.bottom.rounded())
             } action: { old, new in
                 watch.latestOffset = new.offsetY; watch.latestEnd = new.end; watch.latest = new.dict
+                TranscriptProbe.shared.scrollOffset(new.offsetY, contentHeight: new.contentHeight,
+                                                    visibleHeight: new.containerHeight)   // telemetry (Ops F-37)
                 let moved = new.offsetY - old.offsetY
                 guard moved != 0 else { return }   // offset stayed put (content changed around it)
                 guard !motion.userMoving,

@@ -134,7 +134,8 @@ Richard, 2026-11-08: "catch whenever the screen is blank. I'm seeing it quite of
 - **On a blank:** one `mclaude.rule.broken` record with rule `transcript_blank`, in its own trace (span `transcript.blank`), carrying:
   - the session ID, event count and time since the session was opened
   - the transcript scroll view's state, read only at that moment: vertical and horizontal offset, content size, visible height, insets, and whether it's being dragged or decelerating
-  - all the ring buffers
+  - all the ring buffers, including `offsets`: the scroll offset, content height and visible height over time (one entry per 150 ms, plus any jump over 400 pt; the last 30), so the report shows how the reader got there
+  - `stacks`: where the lazy history stack and the normally laid-out newest rows sit, measured from the top of the visible area (`min_y`, `height`). It shows whether the lazy stack still covered the screen when no row in it was built (Ops F-37, build 156: two blanks of 4.5 s and about 17 s, while Richard scrolled about 5,000 pt up in a 499-event session with the keyboard up. The only live rows were the 15 laid out normally at the bottom, and the CPU was idle). The unblank record has it at the blank and at the unblank.
   - a screenshot, as for the other probes
   - a `kind`, also as a record attribute: `rows_offscreen` when the session has events (rows exist and none is on screen), `not_loaded` when it has none yet (its first load is in flight or failed)
   - at most one report per 2 minutes **for each kind**, so a slow first load can't use up the report for a rendering blank right after it (F-8: a send-time blank with 200 events went unreported 27 s after a `not_loaded` one)
