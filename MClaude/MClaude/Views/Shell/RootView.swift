@@ -118,6 +118,21 @@ struct RootView: View {
         }
         .background(Theme.bgPage.ignoresSafeArea())
         #if DEBUG
+        // Simulator check (Ops F-35): `-MClaudeSwitchTo <id>` switches from the open session to
+        // <id> and back through the drawer 4 times.
+        .task {
+            guard let other = UserDefaults.standard.string(forKey: "MClaudeSwitchTo") else { return }
+            try? await Task.sleep(for: .seconds(8))
+            let home = selectedSessionId == other ? appState.sessions.first { $0.id != other }?.id : selectedSessionId
+            for _ in 0..<4 {
+                setDrawer(true); try? await Task.sleep(for: .seconds(1.5))
+                selectedSessionId = other; setDrawer(false); try? await Task.sleep(for: .seconds(4))
+                setDrawer(true); try? await Task.sleep(for: .seconds(1.5))
+                selectedSessionId = home; setDrawer(false); try? await Task.sleep(for: .seconds(4))
+            }
+        }
+        #endif
+        #if DEBUG
         // Simulator check (Ops F-29): `-MClaudeDrawerLoop YES` loads 5 older-history pages for the
         // open session, then opens and closes the drawer 4 times, 3 s apart.
         .task {

@@ -420,7 +420,19 @@ struct ConversationView: View {
         jumpWatch.leftBottomCheck?.cancel()
         jumpWatch.leftBottomCheck = Task { @MainActor in
             @MainActor func stillGone() -> Bool {
-                !Task.isCancelled && !sentinelVisible && isNearBottom && !userScrolling && !jumpWatch.awayOnPurpose
+                guard !Task.isCancelled, !sentinelVisible, isNearBottom, !userScrolling, !jumpWatch.awayOnPurpose else {
+                    return false
+                }
+                // Ops F-35: the sentinel's geometry can stay "off screen" while the scroll view
+                // shows the bottom (it only re-reports when it moves, and a short transcript can't
+                // move). Trust the scroll view, and put the sentinel state right.
+                if TranscriptProbe.shared.scrollViewShowsBottom() == true {
+                    sentinelVisible = true
+                    TranscriptProbe.shared.bottomSentinel(true)
+                    TranscriptProbe.shared.note(.scrolls, ["source": "sentinel_resync"])   // telemetry
+                    return false
+                }
+                return true
             }
             try? await Task.sleep(for: .milliseconds(150))
             guard stillGone() else { return }
@@ -724,6 +736,23 @@ struct ConversationView: View {
                 guard let focus = focusFinding else { return }
                 await land(on: focus, proxy)
             }
+            #if DEBUG
+            // Simulator check (Ops F-35): `-MClaudeStaleSentinel YES` marks the bottom sentinel
+            // off screen 3s after the transcript appears (the stale state seen on the phone), as
+            // if it had just gone off while following.
+            .task {
+                // `away`: first scroll the newest rows off screen (the bottom really is gone)
+                guard let mode = UserDefaults.standard.string(forKey: "MClaudeStaleSentinel"), !exportMode else { return }
+                try? await Task.sleep(for: .seconds(3))
+                if mode == "away", let sv = TranscriptProbe.transcriptScrollView(viewportWidth: nil) {
+                    sv.setContentOffset(CGPoint(x: 0, y: max(-sv.adjustedContentInset.top, sv.contentOffset.y - 600)), animated: false)
+                    try? await Task.sleep(for: .milliseconds(300))
+                }
+                sentinelVisible = false
+                TranscriptProbe.shared.bottomSentinel(false)
+                watchLeftBottom(proxy)
+            }
+            #endif
             .onChange(of: pendingQuestionEventId) { _, newId in
                 // A question just became pending: bring it into view if the user is at the bottom;
                 // otherwise the "Question waiting" pill offers a jump.

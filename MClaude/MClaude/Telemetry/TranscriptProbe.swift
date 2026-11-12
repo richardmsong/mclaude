@@ -189,6 +189,16 @@ final class TranscriptProbe {
     /// The transcript's bottom sentinel came on or went off screen.
     func bottomSentinel(_ visible: Bool) { bottomSentinelVisible = visible }
 
+    /// Whether the transcript's UIScrollView shows the end of its content (within `slack` points;
+    /// the sentinel sits 9pt above the end). The sentinel's geometry can stay "off screen" after the
+    /// bottom is back in view (Ops F-35: a short session, content 430pt in a 742pt view, reported as
+    /// having left the bottom), so the jump checks confirm against this. nil: no scroll view found.
+    func scrollViewShowsBottom(slack: CGFloat = 12) -> Bool? {
+        guard let sv = Self.transcriptScrollView(viewportWidth: viewport?.width) else { return nil }
+        let visibleBottom = sv.contentOffset.y + sv.bounds.height - sv.adjustedContentInset.bottom
+        return visibleBottom >= sv.contentSize.height - slack
+    }
+
     // MARK: - Scroll jump probe (docs/plan-observability.md → Scroll jump probe)
 
     /// When the app last scrolled the transcript itself (any scrolls-ring entry but the
@@ -317,7 +327,7 @@ final class TranscriptProbe {
 
     /// The transcript's UIScrollView, read only when a blank is confirmed or ends: the tallest vertical
     /// scroll view as wide as the viewport.
-    private static func transcriptScrollView(viewportWidth: CGFloat?) -> UIScrollView? {
+    static func transcriptScrollView(viewportWidth: CGFloat?) -> UIScrollView? {
         guard let window = UIApplication.shared.connectedScenes
             .compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first else { return nil }
         var best: UIScrollView?
