@@ -154,21 +154,31 @@ final class WatchStore: NSObject {
         }
     }
 
-    /// Earlier turns (docs/plan-watch-app.md → Past turns); nil when the request failed.
-    func pastTurns(_ id: String) async -> [PastTurn]? {
-        guard let reply = await request([WatchSnapshot.requestKey: WatchSnapshot.requestTurns, "id": id], timeout: 20),
-              let data = reply["turns"] as? Data else { return nil }
-        return LiveTurn.decodeTurns(data)
+    // MARK: - Turns from history (docs/plan-watch-app.md → Relay → Turns from history)
+
+    /// Your past prompts, newest first; nil when the request failed.
+    func prompts(_ id: String) async -> [HistoryTurn.PromptRow]? {
+        guard let reply = await request([WatchSnapshot.requestKey: WatchSnapshot.requestPrompts, "id": id], timeout: 20),
+              let data = reply["prompts"] as? Data else { return nil }
+        return LiveTurn.decodePrompts(data)
     }
 
-    enum FullMessage { case text(String), none, failed }
+    enum TurnLoad: Equatable { case turn(HistoryTurn), none, failed }
 
-    /// Claude's last answer in full (docs/plan-watch-app.md → Last answer).
-    func fullMessage(_ id: String) async -> FullMessage {
-        guard let reply = await request([WatchSnapshot.requestKey: WatchSnapshot.requestMessage, "id": id],
+    /// One whole turn (`latest` = the newest).
+    func historyTurn(_ id: String, turn: String = "latest") async -> TurnLoad {
+        guard let reply = await request([WatchSnapshot.requestKey: WatchSnapshot.requestTurn, "id": id, "turn": turn],
                                         timeout: 20) else { return .failed }
-        if let text = reply["text"] as? String { return .text(text) }
+        if let data = reply["turn"] as? Data { return LiveTurn.decodeTurn(data).map(TurnLoad.turn) ?? .failed }
         return reply["error"] == nil ? .none : .failed
+    }
+
+    /// What each tool call ran and its output; nil when the request failed.
+    func tools(_ id: String, ids: [String]) async -> [HistoryTurn.ToolDetail]? {
+        guard let reply = await request([WatchSnapshot.requestKey: WatchSnapshot.requestTools, "id": id, "ids": ids],
+                                        timeout: 20),
+              let data = reply["tools"] as? Data else { return nil }
+        return LiveTurn.decodeTools(data)
     }
 
     // MARK: - Live view

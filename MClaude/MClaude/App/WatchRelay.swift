@@ -33,9 +33,10 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
     func session(_ session: WCSession, didReceiveMessage message: [String: Any],
                  replyHandler: @escaping ([String: Any]) -> Void) {
         let type = message[WatchSnapshot.requestKey] as? String
-        if type == WatchSnapshot.requestMessage { handleFullMessage(message, replyHandler: replyHandler); return }
         if type == WatchSnapshot.requestLive { handleLive(message, replyHandler: replyHandler); return }
-        if type == WatchSnapshot.requestTurns { handleTurns(message, replyHandler: replyHandler); return }
+        if type == WatchSnapshot.requestPrompts || type == WatchSnapshot.requestTurn || type == WatchSnapshot.requestTools {
+            handleHistory(type!, message, replyHandler: replyHandler); return
+        }
         guard type == WatchSnapshot.requestRefresh || type == WatchSnapshot.requestAction
                 || type == WatchSnapshot.requestMarkRead else {
             replyHandler([:]); return
@@ -148,40 +149,34 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
         liveTask = .invalid
     }
 
-    // MARK: - Past turns (docs/plan-watch-app.md → Relay → Past turns)
+    // MARK: - Turns from history (docs/plan-watch-app.md → Relay → Turns from history)
 
-    private func handleTurns(_ message: [String: Any], replyHandler: @escaping ([String: Any]) -> Void) {
+    private func handleHistory(_ type: String, _ message: [String: Any], replyHandler: @escaping ([String: Any]) -> Void) {
         guard let client = client() else { replyHandler(["error": WatchSnapshot.Failure.signedOut.rawValue]); return }
         guard let id = message["id"] as? String else { replyHandler(["error": "server"]); return }
-        let task = UIApplication.shared.beginBackgroundTask(withName: "watch-turns")
+        let task = UIApplication.shared.beginBackgroundTask(withName: "watch-history")
         Task {
             defer { if task != .invalid { UIApplication.shared.endBackgroundTask(task) } }
-            guard let page = try? await client.fetchHistory(id: id, before: nil, limit: 300) else {
+            guard let page = try? await client.fetchHistory(id: id, before: nil, limit: 1000) else {
                 replyHandler(["error": "server"]); return
             }
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
-            let data = (try? encoder.encode(PastTurn.group(page.events))) ?? Data("[]".utf8)
-            replyHandler(["turns": data])
-        }
-    }
-
-    // MARK: - Full message (docs/plan-watch-app.md → Relay)
-
-    /// Claude's last answer in full (Markdown as written), capped at 20,000 characters.
-    private func handleFullMessage(_ message: [String: Any], replyHandler: @escaping ([String: Any]) -> Void) {
-        guard let client = client() else { replyHandler(["error": WatchSnapshot.Failure.signedOut.rawValue]); return }
-        guard let id = message["id"] as? String else { replyHandler(["error": "server"]); return }
-        let task = UIApplication.shared.beginBackgroundTask(withName: "watch-message")
-        Task {
-            defer { if task != .invalid { UIApplication.shared.endBackgroundTask(task) } }
-            guard let page = try? await client.fetchHistory(id: id, before: nil, limit: 40) else {
-                replyHandler(["error": "server"]); return
+            switch type {
+            case WatchSnapshot.requestPrompts:
+                let rows = HistoryTurn.prompts(HistoryTurn.group(page.events))
+                replyHandler(["prompts": (try? encoder.encode(rows)) ?? Data("[]".utf8)])
+            case WatchSnapshot.requestTurn:
+                let turns = HistoryTurn.group(page.events)
+                let wanted = message["turn"] as? String ?? "latest"
+                let turn = wanted == "latest" ? turns.last : turns.first { $0.id == wanted }
+                if let turn, let data = try? encoder.encode(turn) { replyHandler(["turn": data]) }
+                else { replyHandler(["turn": NSNull()]) }
+            default:
+                let ids = message["ids"] as? [String] ?? []
+                let tools = HistoryTurn.tools(ids, in: page.events)
+                replyHandler(["tools": (try? encoder.encode(tools)) ?? Data("[]".utf8)])
             }
-            let last = page.events.last { $0.type == .text && !($0.text ?? "").allSatisfy(\.isWhitespace) }
-            guard var text = last?.text else { replyHandler([:]); return }
-            if text.count > 20_000 { text = String(text.prefix(20_000)) + "…" }
-            replyHandler(["text": text])
         }
     }
 

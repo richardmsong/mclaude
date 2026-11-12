@@ -1,49 +1,5 @@
 import SwiftUI
 
-/// Claude's last answer in full, rendered for the watch (docs/plan-watch-app.md → Last answer).
-struct LastAnswerView: View {
-    let sessionId: String
-    @Environment(WatchStore.self) private var store
-
-    enum Load { case loading, text(String), none, failed }
-    @State private var load: Load = .loading
-
-    var body: some View {
-        Group {
-            switch load {
-            case .loading:
-                ProgressView()
-            case .text(let markdown):
-                ScrollView {
-                    WatchMarkdown(blocks: WatchMarkdown.parse(markdown))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            case .none:
-                Text("No message yet").font(.footnote).foregroundStyle(WatchTheme.textMuted)
-            case .failed:
-                VStack(spacing: 8) {
-                    Text("Couldn't load the message")
-                        .font(.footnote)
-                        .multilineTextAlignment(.center)
-                        .foregroundStyle(WatchTheme.textSecondary)
-                    Button("Retry") { Task { await fetch() } }
-                }
-            }
-        }
-        .navigationTitle("Last answer")
-        .task { await fetch() }
-    }
-
-    private func fetch() async {
-        load = .loading
-        switch await store.fullMessage(sessionId) {
-        case .text(let t): load = .text(t)
-        case .none: load = .none
-        case .failed: load = .failed
-        }
-    }
-}
-
 /// A small block-level Markdown renderer: headings, paragraphs (inline Markdown via
 /// AttributedString), list items, quotes, code blocks, tables and rules.
 struct WatchMarkdown: View {

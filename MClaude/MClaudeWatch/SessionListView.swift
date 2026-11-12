@@ -3,8 +3,9 @@ import SwiftUI
 enum WatchRoute: Hashable {
     case session(String)
     case read
-    case lastAnswer(String)
-    case pastTurns(String)
+    case history(String)
+    case historyTurn(String, String)
+    case toolRun(String, [String], String)
 }
 
 /// docs/plan-watch-app.md → Session list.
@@ -21,8 +22,9 @@ struct SessionListView: View {
                     switch route {
                     case .session(let id): SessionDetailView(sessionId: id)
                     case .read: ReadListView()
-                    case .lastAnswer(let id): LastAnswerView(sessionId: id)
-                    case .pastTurns(let id): PastTurnsView(sessionId: id)
+                    case .history(let id): HistoryView(sessionId: id)
+                    case .historyTurn(let id, let turn): HistoryTurnView(sessionId: id, turnId: turn)
+                    case .toolRun(let id, let ids, let title): ToolRunView(sessionId: id, ids: ids, title: title)
                     }
                 }
         }

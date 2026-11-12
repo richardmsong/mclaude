@@ -21,12 +21,13 @@ public struct WatchSnapshot: Codable, Sendable, Equatable {
     public static let requestRefresh = "refresh"
     public static let requestMarkRead = "markRead"
     public static let requestAction = "action"
-    public static let requestMessage = "message"
     /// Live view (docs/plan-watch-app.md → Relay → Live): request, and the iPhone's pushed frames.
     public static let requestLive = "live"
     public static let pushLiveFrame = "liveFrame"
-    /// Past turns (docs/plan-watch-app.md → Relay → Past turns).
-    public static let requestTurns = "turns"
+    /// Turns from history (docs/plan-watch-app.md → Relay → Turns from history).
+    public static let requestPrompts = "prompts"
+    public static let requestTurn = "turn"
+    public static let requestTools = "tools"
 
     private static let encoder: JSONEncoder = {
         let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; return e
