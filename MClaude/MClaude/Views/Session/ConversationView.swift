@@ -739,11 +739,26 @@ struct ConversationView: View {
             #if DEBUG
             // Simulator check (Ops F-35): `-MClaudeStaleSentinel YES` marks the bottom sentinel
             // off screen 3s after the transcript appears (the stale state seen on the phone), as
-            // if it had just gone off while following.
+            // if it had just gone off while following. `overscroll` (Ops F-36): instead, puts the
+            // offset 380pt past the end and brings it back to the bottom over 0.1s.
             .task {
                 // `away`: first scroll the newest rows off screen (the bottom really is gone)
                 guard let mode = UserDefaults.standard.string(forKey: "MClaudeStaleSentinel"), !exportMode else { return }
                 try? await Task.sleep(for: .seconds(3))
+                if mode == "overscroll", let sv = TranscriptProbe.transcriptScrollView(viewportWidth: nil) {
+                    // F-36: a drag leaves the offset 380pt past the end; once the drag is over it
+                    // comes back to the bottom over 0.1s
+                    let end = sv.contentSize.height + sv.adjustedContentInset.bottom - sv.bounds.height
+                    scrollMotion.userMoving = true; userScrolling = true
+                    sv.setContentOffset(CGPoint(x: 0, y: end + 380), animated: false)
+                    try? await Task.sleep(for: .milliseconds(50))
+                    scrollMotion.userMoving = false; userScrolling = false
+                    for k in 1...7 {
+                        try? await Task.sleep(for: .milliseconds(15))
+                        sv.setContentOffset(CGPoint(x: 0, y: end + 380 * CGFloat(7 - k) / 7), animated: false)
+                    }
+                    return
+                }
                 if mode == "away", let sv = TranscriptProbe.transcriptScrollView(viewportWidth: nil) {
                     sv.setContentOffset(CGPoint(x: 0, y: max(-sv.adjustedContentInset.top, sv.contentOffset.y - 600)), animated: false)
                     try? await Task.sleep(for: .milliseconds(300))
@@ -2829,6 +2844,13 @@ private struct JumpDetector: ViewModifier {
                           now.timeIntervalSince(TranscriptProbe.shared.lastAppScrollAt) > 0 else { return }
                     let lasting = (watch.latestOffset - fromOffset) - (watch.latestEnd - fromEnd)
                     guard abs(lasting) > Self.threshold else { return }
+                    // Following, and it ended at the bottom: that's where following keeps it, not a
+                    // lost place (Ops F-36: 380pt past the end when the drawer opened, then back to
+                    // the bottom within 0.1s; the reader's place didn't change).
+                    if following(), TranscriptProbe.shared.scrollViewShowsBottom() == true {
+                        TranscriptProbe.shared.note(.scrolls, ["source": "moved_to_bottom", "moved_pt": Double(lasting)])   // telemetry
+                        return
+                    }
                     TranscriptProbe.shared.reportJump(kind: "moved", following: following(), sentinelVisible: sentinelVisible(),
                                                       details: ["moved_pt": Double(lasting), "duration_s": seconds,
                                                                 "steps": steps, "phase": motion.phase,

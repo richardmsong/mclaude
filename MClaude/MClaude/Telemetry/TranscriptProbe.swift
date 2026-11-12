@@ -98,7 +98,8 @@ final class TranscriptProbe {
         rings[ring] = list
         // The app's own scrolls, so the jump probe can tell them from jumps nobody asked for
         if ring == .scrolls, let source = entry["source"] as? String,
-           source != "past_end", source != "overscroll_skipped" {
+           source != "past_end", source != "overscroll_skipped", source != "sentinel_resync",
+           source != "moved_to_bottom" {
             lastAppScrollAt = Date()
         }
         // A successful load: from then on, zero events in that session means an empty chat. Kept
@@ -202,7 +203,7 @@ final class TranscriptProbe {
     // MARK: - Scroll jump probe (docs/plan-observability.md → Scroll jump probe)
 
     /// When the app last scrolled the transcript itself (any scrolls-ring entry but the
-    /// overscroll bookkeeping ones).
+    /// overscroll and jump-check bookkeeping ones).
     private(set) var lastAppScrollAt = Date.distantPast
     private var lastJumpReport: [String: Date] = [:]
 
