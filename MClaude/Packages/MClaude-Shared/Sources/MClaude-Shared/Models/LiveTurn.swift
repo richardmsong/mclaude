@@ -10,15 +10,25 @@ public struct LiveTurn: Codable, Sendable, Equatable {
         public var text: String
         public var startedAt: Date?
         public var done: Bool
+        /// Tool blocks: which call it was (summary only in turns built from history).
+        public var tool: ToolRef?
         public var id: Int { index }
 
-        public init(index: Int, kind: String, text: String, startedAt: Date?, done: Bool) {
+        public init(index: Int, kind: String, text: String, startedAt: Date?, done: Bool, tool: ToolRef? = nil) {
             self.index = index
             self.kind = kind
             self.text = text
             self.startedAt = startedAt
             self.done = done
+            self.tool = tool
         }
+    }
+
+    public struct ToolRef: Codable, Sendable, Equatable, Hashable {
+        public let id: String
+        public let name: String
+        public let summary: String?
+        public init(id: String, name: String, summary: String? = nil) { self.id = id; self.name = name; self.summary = summary }
     }
 
     /// The message that started the turn (docs/plan-watch-app.md → Live stream).
@@ -66,7 +76,7 @@ public struct LiveTurn: Codable, Sendable, Equatable {
             } else if fb.index == (blocks.last?.index ?? -1) + 1 {
                 if !blocks.isEmpty { blocks[blocks.count - 1].done = true }
                 blocks.append(Block(index: fb.index, kind: fb.kind, text: fb.append,
-                                    startedAt: fb.startedAt, done: false))
+                                    startedAt: fb.startedAt, done: false, tool: fb.tool))
             } else {
                 return false
             }
@@ -94,7 +104,9 @@ public struct LiveTurn: Codable, Sendable, Equatable {
 
     public static func decode(_ data: Data) -> LiveTurn? { try? decoder.decode(LiveTurn.self, from: data) }
     public static func decodeFrame(_ data: Data) -> LiveFrame? { try? decoder.decode(LiveFrame.self, from: data) }
-    public static func decodeTurns(_ data: Data) -> [PastTurn]? { try? decoder.decode([PastTurn].self, from: data) }
+    public static func decodeTurn(_ data: Data) -> HistoryTurn? { try? decoder.decode(HistoryTurn.self, from: data) }
+    public static func decodePrompts(_ data: Data) -> [HistoryTurn.PromptRow]? { try? decoder.decode([HistoryTurn.PromptRow].self, from: data) }
+    public static func decodeTools(_ data: Data) -> [HistoryTurn.ToolDetail]? { try? decoder.decode([HistoryTurn.ToolDetail].self, from: data) }
 
     /// The feed as the watch shows it: thinking and text blocks, and each run of consecutive
     /// tool blocks folded into one item.
@@ -108,7 +120,8 @@ public struct LiveTurn: Codable, Sendable, Equatable {
                 while j + 1 < blocks.count, blocks[j + 1].kind == "tool" { j += 1 }
                 let next = j + 1 < blocks.count ? blocks[j + 1] : nil
                 let running = next == nil && active
-                items.append(.tools(id: b.index, start: b.startedAt, end: next?.startedAt, running: running))
+                let refs = blocks[i...j].compactMap(\.tool)
+                items.append(.tools(id: b.index, start: b.startedAt, end: next?.startedAt, running: running, tools: refs))
                 i = j + 1
             } else {
                 let growing = !b.done && active && i == blocks.count - 1
@@ -123,11 +136,11 @@ public struct LiveTurn: Codable, Sendable, Equatable {
     public enum FeedItem: Equatable, Identifiable, Sendable {
         case thinking(id: Int, text: String, growing: Bool)
         case text(id: Int, text: String, growing: Bool)
-        case tools(id: Int, start: Date?, end: Date?, running: Bool)
+        case tools(id: Int, start: Date?, end: Date?, running: Bool, tools: [ToolRef])
 
         public var id: Int {
             switch self {
-            case .thinking(let id, _, _), .text(let id, _, _), .tools(let id, _, _, _): id
+            case .thinking(let id, _, _), .text(let id, _, _), .tools(let id, _, _, _, _): id
             }
         }
     }
@@ -141,6 +154,7 @@ public struct LiveFrame: Codable, Sendable {
         public let append: String
         public let new: Bool?
         public let startedAt: Date?
+        public let tool: LiveTurn.ToolRef?
     }
 
     public let id: String
@@ -151,55 +165,196 @@ public struct LiveFrame: Codable, Sendable {
     public let blocks: [Block]
 }
 
-/// An earlier turn for the Past turns screen (docs/plan-watch-app.md → Relay → Past turns).
-public struct PastTurn: Codable, Sendable, Equatable, Identifiable {
-    public let prompt: String
-    public let from: String?
-    public let reply: String?
+/// Turns read from a session's history (docs/plan-watch-app.md → Relay → Turns from history).
+public struct HistoryTurn: Codable, Sendable, Equatable {
+    public let id: String
+    public let prompt: LiveTurn.Prompt
     public let at: Date?
-    public var id: String { "\(at?.timeIntervalSince1970 ?? 0)-\(prompt.prefix(20))" }
+    public var blocks: [LiveTurn.Block]
 
-    public init(prompt: String, from: String?, reply: String?, at: Date?) {
-        self.prompt = prompt; self.from = from; self.reply = reply; self.at = at
+    public init(id: String, prompt: LiveTurn.Prompt, at: Date?, blocks: [LiveTurn.Block]) {
+        self.id = id; self.prompt = prompt; self.at = at; self.blocks = blocks
     }
 
-    /// Group history (oldest first) into turns: each starts at a main-thread user message (yours
-    /// or another session's); its reply is Claude's last text before the next turn. Newest first,
-    /// up to `limit`, leaving out the newest turn (it's on the session screen).
-    public static func group(_ events: [SessionEvent], limit: Int = 15) -> [PastTurn] {
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        func date(_ s: String) -> Date? { iso.date(from: s) ?? ISO8601DateFormatter().date(from: s) }
+    /// As a finished live turn, for the turn view.
+    public var asLiveTurn: LiveTurn { LiveTurn(turn: 0, active: false, prompt: prompt, blocks: blocks) }
 
-        var turns: [(prompt: String, from: String?, reply: String?, at: Date?)] = []
+    public struct PromptRow: Codable, Sendable, Equatable, Identifiable, Hashable {
+        public let id: String
+        public let text: String
+        public let from: String?
+        public let at: Date?
+        public init(id: String, text: String, from: String?, at: Date?) { self.id = id; self.text = text; self.from = from; self.at = at }
+    }
+
+    public struct ToolDetail: Codable, Sendable, Equatable, Identifiable {
+        public let id: String
+        public let name: String
+        public let input: String?
+        public let output: String?
+        public let isError: Bool
+        public init(id: String, name: String, input: String?, output: String?, isError: Bool) {
+            self.id = id; self.name = name; self.input = input; self.output = output; self.isError = isError
+        }
+    }
+
+    /// Group history (oldest first) into turns. A turn starts at a main-thread user message (yours,
+    /// or another session's); its blocks are Claude's main-thread thinking, text and tool calls.
+    public static func group(_ events: [SessionEvent]) -> [HistoryTurn] {
+        var turns: [HistoryTurn] = []
         for e in events where e.subagentInfo == nil {
             switch e.type {
             case .user:
-                if let peers = e.peerMessages, let first = peers.first(where: { !$0.isSent }) {
-                    let own = (e.peerOtherText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    if own.isEmpty {
-                        turns.append((first.body, first.peer?.name ?? "Another session", nil, date(e.timestamp)))
-                        continue
-                    }
+                if let prompt = prompt(of: e) {
+                    turns.append(HistoryTurn(id: e.uuid, prompt: prompt, at: date(e.timestamp), blocks: []))
                 }
-                let text = (e.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty, !text.hasPrefix("<"), !text.hasPrefix("The previous turn was interrupted"),
-                      !text.hasPrefix("Caveat:") else { continue }
-                turns.append((text, nil, nil, date(e.timestamp)))
+            case .thinking:
+                append(&turns, kind: "thinking", text: e.thinking ?? e.text ?? "", e)
             case .text:
-                guard !turns.isEmpty, let t = e.text, !t.allSatisfy(\.isWhitespace) else { continue }
-                turns[turns.count - 1].reply = t
+                guard let t = e.text, !t.allSatisfy(\.isWhitespace) else { continue }
+                append(&turns, kind: "text", text: t, e)
+            case .toolUse:
+                guard let u = e.toolUse else { continue }
+                append(&turns, kind: "tool", text: "", e,
+                       tool: LiveTurn.ToolRef(id: u.id, name: u.name, summary: u.inputSummary.isEmpty ? nil : u.inputSummary))
             default:
                 continue
             }
         }
-        return turns.dropLast().reversed().prefix(limit).map {
-            PastTurn(prompt: cap($0.prompt, 300), from: $0.from, reply: $0.reply.map { cap($0, 3000) }, at: $0.at)
+        return turns.map { $0.capped() }
+    }
+
+    private static func append(_ turns: inout [HistoryTurn], kind: String, text: String, _ e: SessionEvent,
+                               tool: LiveTurn.ToolRef? = nil) {
+        guard !turns.isEmpty else { return }
+        let index = turns[turns.count - 1].blocks.count
+        turns[turns.count - 1].blocks.append(LiveTurn.Block(index: index, kind: kind, text: text,
+                                                            startedAt: date(e.timestamp), done: true, tool: tool))
+    }
+
+    /// The message that starts a turn, or nil (slash-command echoes, restart nudges, empty lines).
+    static func prompt(of e: SessionEvent) -> LiveTurn.Prompt? {
+        if let peers = e.peerMessages, let first = peers.first(where: { !$0.isSent }),
+           (e.peerOtherText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return LiveTurn.Prompt(text: first.body, from: first.peer?.name ?? "Another session")
+        }
+        let text = (e.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !text.hasPrefix("<"), !text.hasPrefix("The previous turn was interrupted"),
+              !text.hasPrefix("Caveat:"), !text.hasPrefix("[Request interrupted") else { return nil }
+        return LiveTurn.Prompt(text: text, from: nil)
+    }
+
+    /// Thinking keeps its last 4,000 characters, text its first 8,000; over 60,000 in all, the
+    /// oldest thinking goes first.
+    func capped() -> HistoryTurn {
+        var t = self
+        for i in t.blocks.indices {
+            let text = t.blocks[i].text
+            if t.blocks[i].kind == "thinking", text.count > 4000 { t.blocks[i].text = "…" + text.suffix(3999) }
+            if t.blocks[i].kind == "text", text.count > 8000 { t.blocks[i].text = text.prefix(7999) + "…" }
+        }
+        var total = t.blocks.reduce(0) { $0 + $1.text.count }
+        var i = 0
+        while total > 60_000, i < t.blocks.count {
+            if t.blocks[i].kind == "thinking", !t.blocks[i].text.isEmpty {
+                total -= t.blocks[i].text.count
+                t.blocks[i].text = ""
+            }
+            i += 1
+        }
+        t.blocks.removeAll { $0.kind == "thinking" && $0.text.isEmpty }
+        for i in t.blocks.indices { t.blocks[i] = LiveTurn.Block(index: i, kind: t.blocks[i].kind, text: t.blocks[i].text,
+                                                                  startedAt: t.blocks[i].startedAt, done: true, tool: t.blocks[i].tool) }
+        return t
+    }
+
+    /// Prompt rows, newest first, up to 50, text capped at 200 characters.
+    public static func prompts(_ turns: [HistoryTurn]) -> [PromptRow] {
+        turns.reversed().prefix(50).map {
+            PromptRow(id: $0.id, text: $0.prompt.text.count > 200 ? $0.prompt.text.prefix(199) + "…" : $0.prompt.text,
+                      from: $0.prompt.from, at: $0.at)
         }
     }
 
-    static func cap(_ s: String, _ limit: Int) -> String {
-        s.count > limit ? String(s.prefix(limit)) + "…" : s
+    /// Each requested call's input (≤ 1,500 chars) and result (≤ 3,000; nil while running), in order.
+    public static func tools(_ ids: [String], in events: [SessionEvent]) -> [ToolDetail] {
+        var uses: [String: ToolUseBlock] = [:]
+        var results: [String: ToolResultBlock] = [:]
+        for e in events {
+            if let u = e.toolUse { uses[u.id] = u }
+            for r in e.toolResults ?? [] { results[r.toolUseId] = r }
+        }
+        func cap(_ s: String, _ n: Int) -> String { s.count > n ? s.prefix(n - 1) + "…" : s }
+        return ids.compactMap { id in
+            guard let u = uses[id] else { return nil }
+            let input = ranText(u.fullInput) ?? u.fullInput ?? (u.inputSummary.isEmpty ? nil : u.inputSummary)
+            return ToolDetail(id: id, name: u.name, input: input.map { cap($0, 1500) },
+                              output: results[id].map { cap($0.content, 3000) }, isError: results[id]?.isError ?? false)
+        }
+    }
+
+    /// What a call ran, from its JSON input: the command, file, pattern, URL or query (nil if none).
+    static func ranText(_ fullInput: String?) -> String? {
+        guard let data = fullInput?.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        for key in ["command", "file_path", "notebook_path", "pattern", "url", "query", "prompt", "description"] {
+            if let v = json[key] as? String, !v.isEmpty {
+                if key == "pattern", let path = json["path"] as? String { return "\(v)  in \(path)" }
+                return v
+            }
+        }
+        return nil
+    }
+
+    private static func date(_ s: String) -> Date? {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f.date(from: s) ?? ISO8601DateFormatter().date(from: s)
+    }
+}
+
+/// "Read 3 files · ran 2 commands" for a run of tool calls (docs/plan-watch-app.md → Turn view).
+public enum ToolSummary {
+    public static func describe(_ tools: [LiveTurn.ToolRef]) -> String {
+        guard !tools.isEmpty else { return "Worked" }
+        var order: [String] = []
+        var counts: [String: Int] = [:]
+        for t in tools {
+            let k = kind(t.name)
+            if counts[k] == nil { order.append(k) }
+            counts[k, default: 0] += 1
+        }
+        let parts = order.map { phrase($0, counts[$0]!) }
+        let joined = parts.joined(separator: " · ")
+        return joined.prefix(1).uppercased() + joined.dropFirst()
+    }
+
+    private static func kind(_ name: String) -> String {
+        switch name {
+        case "Read": return "read"
+        case "Grep", "Glob": return "search"
+        case "Bash", "BashOutput": return "bash"
+        case "Edit", "Write", "NotebookEdit", "MultiEdit": return "edit"
+        case "WebFetch", "WebSearch": return "web"
+        case "Agent", "Task": return "agent"
+        default:
+            if name.hasPrefix("mcp__") { return "use:" + (name.split(separator: "_").dropFirst(1).first.map(String.init) ?? name) }
+            return "use:" + name
+        }
+    }
+
+    private static func phrase(_ kind: String, _ n: Int) -> String {
+        switch kind {
+        case "read": return n == 1 ? "read 1 file" : "read \(n) files"
+        case "search": return n == 1 ? "searched once" : "searched \(n) times"
+        case "bash": return n == 1 ? "ran 1 command" : "ran \(n) commands"
+        case "edit": return n == 1 ? "edited 1 file" : "edited \(n) files"
+        case "web": return "searched the web"
+        case "agent": return n == 1 ? "ran 1 agent" : "ran \(n) agents"
+        default:
+            let name = String(kind.dropFirst(4))
+            return "used " + name
+        }
     }
 }
 

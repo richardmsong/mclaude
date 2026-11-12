@@ -3,8 +3,8 @@ import SwiftUI
 import WatchKit
 #endif
 
-/// docs/plan-watch-app.md → Session screen. One conversation-style screen that never swaps
-/// layouts: the latest turn streams in while Claude works and stops growing when it's done.
+/// docs/plan-watch-app.md → Turn view. Opens straight into one turn: the one streaming, or the
+/// last completed one, prompt first. A new prompt clears it to that prompt.
 struct SessionDetailView: View {
     let sessionId: String
     @Environment(WatchStore.self) private var store
@@ -19,7 +19,11 @@ struct SessionDetailView: View {
     @State private var failed = false
     /// A Talk message that failed to send, offered again by Type.
     @State private var retryText: String?
-    @State private var promptExpanded = false
+    /// The newest turn, loaded whole from history when Claude isn't working.
+    @State private var latestTurn: HistoryTurn?
+    /// A prompt you just sent while Claude was idle: shown until its turn arrives.
+    @State private var pendingPrompt: String?
+    @State private var pendingAfterTurn = 0
     /// Keep the newest line in view (scrolling up pauses it, watchOS 11+).
     @State private var following = true
 
@@ -42,21 +46,32 @@ struct SessionDetailView: View {
         // A new pending request starts with fresh selections; a new turn starts collapsed.
         .onChange(of: session?.questions ?? []) { _, _ in picks = [:]; otherText = [:]; otherChosen = [] }
         // A new turn starts collapsed and is followed, even if you'd scrolled up in the last one.
-        .onChange(of: store.live[sessionId]?.turn) { _, _ in promptExpanded = false; following = true }
+        // A new turn: the screen clears to it and follows it.
+        .onChange(of: store.live[sessionId]?.turn) { _, newTurn in
+            following = true
+            if let newTurn, newTurn > pendingAfterTurn { pendingPrompt = nil }
+        }
+        // When Claude isn't working, show the newest turn whole, from history.
+        .task(id: historyKey) { await loadLatestTurn() }
     }
 
     // MARK: - The screen
 
     private func screen(_ s: WatchSession) -> some View {
-        let turn = store.live[sessionId]
+        let turn = shownTurn
         let queued = s.queue ?? []
-        let working = s.state == .working || turn?.active == true
+        let working = s.state == .working || store.live[sessionId]?.active == true
         let questionPending = !s.pendingQuestions.isEmpty
         return ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    TimelineView(.periodic(from: .now, by: 5)) { context in header(s, now: context.date) }
-                    latestTurn(s, turn)
+                    TimelineView(.periodic(from: .now, by: 5)) { context in header(s, now: context.date) }.id("top")
+                    if turn != nil || pendingPrompt != nil {
+                        TurnView(sessionId: sessionId, turn: turn, pendingPrompt: turn == nil ? pendingPrompt : nil)
+                    } else if let text = s.lastText {
+                        // Nothing loaded yet: Claude's last message.
+                        WatchMarkdown(blocks: WatchMarkdown.parse(text))
+                    }
                     queue(queued)
                     pending(s)
                     if !working, s.state != .waiting, s.recap?.nextBy == "claude" {
@@ -71,22 +86,22 @@ struct SessionDetailView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .modifier(FollowTracker(following: $following))
-            // While Claude works, open on the newest line; otherwise at the top of the latest turn.
-            .onAppear { if working { proxy.scrollTo("end", anchor: .bottom) } else { following = false } }
-            .onChange(of: working) { _, nowWorking in
-                if nowWorking { following = true; proxy.scrollTo("end", anchor: .bottom) }
-            }
+            // Opens at the top, on the prompt; follows the newest line while Claude writes.
+            .onAppear { following = working }
+            .onChange(of: store.live[sessionId]?.turn) { _, _ in proxy.scrollTo("top", anchor: .top) }
+            .onChange(of: pendingPrompt) { _, p in if p != nil { proxy.scrollTo("top", anchor: .top) } }
+            // Follow the newest line only while Claude writes; a finished turn stays where you are.
             .onChange(of: store.liveRevision[sessionId] ?? 0) { _, _ in
-                if following { withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo("end", anchor: .bottom) } }
+                if following, working { withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo("end", anchor: .bottom) } }
             }
         }
         .toolbar {
             // Past turns: a small button beside the title, so the conversation starts at the top.
             ToolbarItem(placement: .topBarTrailing) {
-                NavigationLink(value: WatchRoute.pastTurns(s.id)) {
+                NavigationLink(value: WatchRoute.history(s.id)) {
                     Image(systemName: "clock.arrow.circlepath").foregroundStyle(.white)
                 }
-                .accessibilityLabel("Past turns")
+                .accessibilityLabel("History")
             }
             ToolbarItemGroup(placement: .bottomBar) {
                 if working {
@@ -132,49 +147,34 @@ struct SessionDetailView: View {
             .foregroundStyle(WatchTheme.textMuted)
     }
 
-    // MARK: - The latest turn
+    // MARK: - Which turn
 
-    @ViewBuilder private func latestTurn(_ s: WatchSession, _ turn: LiveTurn?) -> some View {
-        if let turn, turn.turn > 0 {
-            if let p = turn.prompt { promptBubble(p) }
-            LiveFeedView(turn: turn)
-            let cut = turn.blocks.last(where: { $0.kind == "text" })?.text.hasPrefix("…") == true
-            if !turn.active, cut { fullMessageButton(s) }
-        } else if let text = s.lastText {
-            // No turn since the server started: Claude's last message.
-            WatchMarkdown(blocks: WatchMarkdown.parse(text))
-            fullMessageButton(s)
-        }
+    /// The live turn while Claude works; otherwise the newest turn from history (or the live
+    /// turn's blocks until it loads). Nil while a just-sent prompt waits for its turn.
+    private var shownTurn: LiveTurn? {
+        let live = store.live[sessionId]
+        if let live, live.active, live.turn > pendingAfterTurn || pendingPrompt == nil { return live }
+        if pendingPrompt != nil { return nil }
+        if let latestTurn { return latestTurn.asLiveTurn }
+        if let live, live.turn > 0 { return live }
+        return nil
     }
 
-    /// What started the turn: a right-aligned bubble (tap to see all of it).
-    private func promptBubble(_ p: LiveTurn.Prompt) -> some View {
-        VStack(alignment: .trailing, spacing: 2) {
-            if let from = p.from {
-                Text("From \(from)").font(.caption2).foregroundStyle(WatchTheme.textMuted)
-            }
-            Button { promptExpanded.toggle() } label: {
-                Text(p.text.isEmpty ? AttributedString("Attachment") : WatchMarkdown.inline(p.text))
-                    .font(.footnote)
-                    .foregroundStyle(p.text.isEmpty ? WatchTheme.textMuted : WatchTheme.textPrimary)
-                    .lineLimit(promptExpanded ? nil : 4)
-                    .multilineTextAlignment(.leading)
-                    .padding(8)
-                    .background(WatchTheme.raised, in: RoundedRectangle(cornerRadius: 12))
-            }
-            .buttonStyle(.plain)
-        }
-        .frame(maxWidth: .infinity, alignment: .trailing)
-        .padding(.leading, 16)
+    /// Reload the whole newest turn whenever a turn ends or a new one is known.
+    private var historyKey: String {
+        let live = store.live[sessionId]
+        return "\(live?.turn ?? -1)-\(live?.active ?? false)"
     }
 
-    private func fullMessageButton(_ s: WatchSession) -> some View {
-        NavigationLink(value: WatchRoute.lastAnswer(s.id)) {
-            Label("Full message", systemImage: "doc.text")
-                .foregroundStyle(WatchTheme.textPrimary)
-                .frame(maxWidth: .infinity)
+    /// Retries every 3 s while the iPhone can't be reached (the task is cancelled when the key changes).
+    private func loadLatestTurn() async {
+        while !Task.isCancelled, store.live[sessionId]?.active != true {
+            switch await store.historyTurn(sessionId) {
+            case .turn(let t): latestTurn = t; return
+            case .none: return
+            case .failed: try? await Task.sleep(for: .seconds(3))
+            }
         }
-        .buttonBorderShape(.capsule)
     }
 
     @ViewBuilder private func queue(_ queued: [WatchSession.Queued]) -> some View {
@@ -258,13 +258,20 @@ struct SessionDetailView: View {
 
     private func send(_ action: String, extra: [String: Any], spinner: String? = nil,
                       onSuccess: @escaping () -> Void = {}, onFailure: @escaping () -> Void = {}) {
+        // A prompt sent while Claude isn't working clears the screen to it at once.
+        let idle = session?.state != .working && store.live[sessionId]?.active != true
+        if action == "reply", idle, let text = extra["text"] as? String {
+            pendingAfterTurn = store.live[sessionId]?.turn ?? 0
+            pendingPrompt = text
+            latestTurn = nil
+        }
         sending = spinner ?? action
         failed = false
         Task {
             let ok = await store.perform(action, on: sessionId, extra: extra)
             sending = nil
             haptic(success: ok)
-            if ok { onSuccess() } else { failed = true; onFailure() }
+            if ok { onSuccess() } else { failed = true; pendingPrompt = nil; onFailure() }
         }
     }
 

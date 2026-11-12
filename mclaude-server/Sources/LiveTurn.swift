@@ -6,6 +6,13 @@ import Foundation
 struct LiveTurn: Sendable {
     enum Kind: String, Codable, Sendable { case thinking, text, tool }
 
+    /// A tool block's call: the stream's `content_block.id` and `.name` (`tool_use`,
+    /// `server_tool_use`, …). Only on tool blocks.
+    struct Tool: Codable, Sendable, Equatable {
+        let id: String
+        let name: String
+    }
+
     struct Block: Sendable {
         let index: Int
         let kind: Kind
@@ -14,6 +21,7 @@ struct LiveTurn: Sendable {
         var cut = false                   // older text was dropped
         let startedAt: Date
         var done = false
+        var tool: Tool? = nil
     }
 
     /// Everything appended since the last frame
@@ -23,6 +31,7 @@ struct LiveTurn: Sendable {
         var append = ""
         let isNew: Bool
         let startedAt: Date
+        var tool: Tool? = nil
     }
 
     static let maxBlocks = 30
@@ -152,19 +161,22 @@ struct LiveTurn: Sendable {
             if !active { begin() }
             let kind: Kind
             var initial = ""
+            var tool: Tool?
             switch block["type"] as? String {
             case "thinking": kind = .thinking; initial = block["thinking"] as? String ?? ""
             case "redacted_thinking": kind = .thinking
             case "text": kind = .text; initial = block["text"] as? String ?? ""
-            default: kind = .tool
+            default:
+                kind = .tool
+                if let id = block["id"] as? String, let name = block["name"] as? String { tool = Tool(id: id, name: name) }
             }
             if !blocks.isEmpty { blocks[blocks.count - 1].done = true }
             let index = nextIndex
             nextIndex += 1
             if let ci = event["index"] as? Int { claudeIndex[ci] = index }
-            blocks.append(Block(index: index, kind: kind, startedAt: date))
+            blocks.append(Block(index: index, kind: kind, startedAt: date, tool: tool))
             if blocks.count > Self.maxBlocks { blocks.removeFirst(blocks.count - Self.maxBlocks) }
-            pending.append(Pending(index: index, kind: kind, isNew: true, startedAt: date))
+            pending.append(Pending(index: index, kind: kind, isNew: true, startedAt: date, tool: tool))
             if !initial.isEmpty { appendText(initial, to: index) }
             return true
         case "content_block_delta":
@@ -211,7 +223,8 @@ struct LiveTurn: Sendable {
             let append: String
             let isNew: Bool
             let startedAt: Date?          // only when new
-            enum CodingKeys: String, CodingKey { case index, kind, append, isNew = "new", startedAt }
+            var tool: Tool? = nil         // only when new, on a tool block
+            enum CodingKeys: String, CodingKey { case index, kind, append, isNew = "new", startedAt, tool }
         }
         let id: String
         let turn: Int
@@ -228,6 +241,7 @@ struct LiveTurn: Sendable {
             let text: String
             let startedAt: Date
             let done: Bool
+            var tool: Tool? = nil         // tool blocks only (omitted otherwise)
         }
         let turn: Int
         let active: Bool
@@ -250,7 +264,7 @@ struct LiveTurn: Sendable {
         guard hasPending else { return nil }
         let frame = Frame(id: id, turn: turn, ended: endedPending, blocks: pending.map {
             Frame.Block(index: $0.index, kind: $0.kind, append: $0.append, isNew: $0.isNew,
-                        startedAt: $0.isNew ? $0.startedAt : nil)
+                        startedAt: $0.isNew ? $0.startedAt : nil, tool: $0.isNew ? $0.tool : nil)
         }, prompt: promptPending ? prompt : nil)
         pending = []
         endedPending = false
@@ -263,7 +277,7 @@ struct LiveTurn: Sendable {
     var snapshot: Snapshot {
         Snapshot(turn: turn, active: active, blocks: blocks.map { b in
             let text = (b.cut || b.count > Self.maxText) ? "…" + String(b.text.suffix(Self.maxText - 1)) : b.text
-            return Snapshot.Block(index: b.index, kind: b.kind, text: text, startedAt: b.startedAt, done: b.done)
+            return Snapshot.Block(index: b.index, kind: b.kind, text: text, startedAt: b.startedAt, done: b.done, tool: b.tool)
         }, prompt: prompt)
     }
 }

@@ -18,6 +18,9 @@ final class LiveTurnTests: XCTestCase {
     private func text(_ i: Int, _ t: String) -> [String: Any] {
         event("{\"type\":\"content_block_delta\",\"index\":\(i),\"delta\":{\"type\":\"text_delta\",\"text\":\"\(t)\"}}")
     }
+    private func toolStart(_ i: Int, id: String, name: String, type: String = "tool_use") -> [String: Any] {
+        event("{\"type\":\"content_block_start\",\"index\":\(i),\"content_block\":{\"type\":\"\(type)\",\"id\":\"\(id)\",\"name\":\"\(name)\",\"input\":{}}}")
+    }
     private let messageStart: String = "{\"type\":\"message_start\",\"message\":{}}"
 
     func testBeforeAnyTurn() {
@@ -147,6 +150,49 @@ final class LiveTurnTests: XCTestCase {
         t.ingest(text(1, "y"))
         let later = try JSONSerialization.jsonObject(with: encoder.encode(t.takeFrame(id: "s12")!)) as! [String: Any]
         XCTAssertEqual(Set((later["blocks"] as! [[String: Any]])[0].keys), ["index", "kind", "append", "new"])
+    }
+
+    func testToolBlockCarriesIdAndNameInFirstFrameAndSnapshot() throws {
+        var t = LiveTurn()
+        t.begin()
+        t.ingest(start(0, "thinking"))
+        t.ingest(thinking(0, "hmm"))
+        t.ingest(toolStart(1, id: "toolu_01A", name: "Bash"))
+        t.ingest(event("{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}"))
+        t.ingest(event(messageStart))
+        t.ingest(toolStart(0, id: "srvtoolu_02B", name: "web_search", type: "server_tool_use"))
+        t.ingest(start(1, "tool_use"))                        // no id/name: no `tool`
+        t.ingest(start(2, "text"))
+        t.ingest(text(2, "done"))
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let frame = try JSONSerialization.jsonObject(with: encoder.encode(t.takeFrame(id: "s1")!)) as! [String: Any]
+        let fb = frame["blocks"] as! [[String: Any]]
+        XCTAssertEqual(fb.map { $0["kind"] as? String }, ["thinking", "tool", "tool", "tool", "text"])
+        XCTAssertEqual(Set(fb[0].keys), ["index", "kind", "append", "new", "startedAt"])
+        XCTAssertEqual(Set(fb[1].keys), ["index", "kind", "append", "new", "startedAt", "tool"])
+        XCTAssertEqual(fb[1]["tool"] as? [String: String], ["id": "toolu_01A", "name": "Bash"])
+        XCTAssertEqual(fb[2]["tool"] as? [String: String], ["id": "srvtoolu_02B", "name": "web_search"])
+        XCTAssertEqual(Set(fb[3].keys), ["index", "kind", "append", "new", "startedAt"])
+        XCTAssertEqual(Set(fb[4].keys), ["index", "kind", "append", "new", "startedAt"])
+
+        // Later appends never carry it (here: text, and an ended frame)
+        t.ingest(text(2, "!"))
+        t.end()
+        let later = t.takeFrame(id: "s1")!
+        XCTAssertTrue(later.ended)
+        XCTAssertEqual(later.blocks.map(\.tool), [nil])
+
+        // The snapshot carries it on every tool block, also after the turn ended
+        XCTAssertEqual(t.snapshot.blocks.map(\.tool), [nil, LiveTurn.Tool(id: "toolu_01A", name: "Bash"),
+                                                       LiveTurn.Tool(id: "srvtoolu_02B", name: "web_search"), nil, nil])
+        let snap = try JSONSerialization.jsonObject(with: encoder.encode(t.snapshot)) as! [String: Any]
+        let sb = snap["blocks"] as! [[String: Any]]
+        XCTAssertEqual(Set(sb[0].keys), ["index", "kind", "text", "startedAt", "done"])
+        XCTAssertEqual(Set(sb[1].keys), ["index", "kind", "text", "startedAt", "done", "tool"])
+        XCTAssertEqual(sb[1]["tool"] as? [String: String], ["id": "toolu_01A", "name": "Bash"])
+        XCTAssertEqual(Set(sb[4].keys), ["index", "kind", "text", "startedAt", "done"])
     }
 
     // MARK: - What started the turn

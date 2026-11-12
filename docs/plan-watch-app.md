@@ -23,12 +23,14 @@ The watch handles the whole check-in loop without the iPhone leaving your pocket
 | Complication | Not yet (2026-11-06). |
 | Look | Black background with Claude accents (2026-11-06). |
 | Data path | The watch never talks to the network or holds the server token; the iPhone app relays (2026-11-06). |
-| Full message | A button on the session screen shows Claude's last answer in full, rendered (2026-11-07). |
+| Full message | A button on the session screen shows Claude's last answer in full, rendered (2026-11-07; replaced 2026-11-12: the turn view shows the whole turn). |
 | Talk | Talk to the session on its screen, transcribed on the watch with Apple's dictation; tapping Done in dictation is fine (2026-11-07). |
 | Live view | While a session works, follow its train of thought: Claude's thinking and text as they're written, not its commands. As little delay as possible, pushed rather than polled (2026-11-10). |
-| Session screen | One conversation-style screen that never swaps layouts: the latest turn (what started it, then Claude's thinking and reply) streams in while Claude works and simply stops growing when it's done, with the recap as one line on top and a Past turns button to review earlier turns (2026-11-11: the swap between the recap and the live feed was "jarring/disjointed"). |
+| Session screen | One conversation-style screen that never swaps layouts: the latest turn (what started it, then Claude's thinking and reply) streams in while Claude works and simply stops growing when it's done, with the recap as one line on top and a Past turns button to review earlier turns (2026-11-11: the swap between the recap and the live feed was "jarring/disjointed"; replaced 2026-11-12 by the turn view). |
 | List summary | No summary line of counts at the top of the list (2026-11-11: "I don't even like that one unread message. I don't really care."). |
-| Session screen top | The conversation starts at the top: no project name or recap line; Past turns is a small title-bar button (2026-11-11: "the actual important stuff is not right at the top of the screen"). |
+| Session screen top | The conversation starts at the top: no project name or recap line; Past turns is a small title-bar button (2026-11-11: "the actual important stuff is not right at the top of the screen"; still true of the 2026-11-12 turn view). |
+| Turn view | Tapping a session opens straight into one turn, the one streaming or the last completed, read top-down: the prompt first, then the whole turn. A new prompt clears the screen to that prompt. A small History button lists past prompts; tapping one shows that turn the same way (2026-11-12, replacing the 2026-11-11 screen and its Past turns list). |
+| Tools in a turn | Each run of tools shows what ran ("Read 3 files · ran 2 commands"); tapping it shows each call and its output (2026-11-12). |
 | Course correction | What you say while Claude works goes through the same queue as on the phone, no cut-in. One button stops Claude; with something queued it reads Send now, because stopping delivers the queue anyway (2026-11-10). |
 
 ## Server
@@ -68,7 +70,7 @@ The session's `prompt` object gains two optional fields so the watch can answer 
 
 The server passes on Claude's main-thread thinking and text while a turn runs, from Claude Code's partial-message stream (subagent output is left out).
 
-- **Live turn:** per session, the server keeps the current turn's blocks in order. A block is `thinking` (its text grows as Claude thinks; redacted thinking has none), `text` (Claude's reply as it's written) or `tool` (any tool call: no text, only when it started). A block is `done` when the next block starts or the turn ends; a tool block counts as running until then, which covers the tool's run time. A new turn (the session starts working again) replaces the previous turn's blocks; after a turn ends its blocks stay until the next one starts.
+- **Live turn:** per session, the server keeps the current turn's blocks in order. A block is `thinking` (its text grows as Claude thinks; redacted thinking has none), `text` (Claude's reply as it's written) or `tool` (any tool call: no text, only when it started, plus `tool: {"id": "<tool_use id>", "name": "<tool name>"}`). A block is `done` when the next block starts or the turn ends; a tool block counts as running until then, which covers the tool's run time. A new turn (the session starts working again) replaces the previous turn's blocks; after a turn ends its blocks stay until the next one starts.
 - **WebSocket `live` frames**, to the same clients that receive the session's events (same ownership rule), at most one per session every 200 ms (the first change after a quiet spell goes out at once), carrying everything new since the last frame:
 
 ```
@@ -76,12 +78,13 @@ The server passes on Claude's main-thread thinking and text while a turn runs, f
 
 {"id": "s12", "turn": 7, "ended": false,
  "blocks": [{"index": 3, "kind": "thinking", "append": "…new text…", "new": false},
-            {"index": 4, "kind": "tool", "append": "", "new": true, "startedAt": "<ISO date>"}]}
+            {"index": 4, "kind": "tool", "append": "", "new": true, "startedAt": "<ISO date>",
+             "tool": {"id": "toolu_01…", "name": "Bash"}}]}
 ```
 
-  `turn` counts up from 1 per session; `index` counts blocks within the turn from 0; `new` marks a block's first appearance (with `startedAt`); `append` is text added since the last frame. When the turn ends, one more frame carries `"ended": true`.
+  `turn` counts up from 1 per session; `index` counts blocks within the turn from 0; `new` marks a block's first appearance (with `startedAt`, and `tool` for a tool block); `append` is text added since the last frame. When the turn ends, one more frame carries `"ended": true`.
 - **What started the turn:** the live turn also carries `prompt`, the turn's first main-thread user message: `{"text": "…", "from": null}` for your message, or `{"text": "…", "from": "<peer session name>"}` for a message from another session. The text is what was typed (uploaded file paths removed), at most 1,000 characters (cut with "…"). It's `null` until that message arrives. A message that was only an attachment has empty `text`. A frame carries `"prompt"` once, in the first frame after it's known. A peer's name is the one the viewer would see for that session (its MClaude name if they can see it, otherwise its last known name, or "Another session").
-- **`GET /sessions/:id/live`** returns the live turn as it stands: `{"turn": 7, "active": true|false, "prompt": {…} | null, "blocks": [{"index", "kind", "text", "startedAt", "done"}]}`. It keeps the last 30 blocks, each with at most 4,000 characters of text (a cut block is "…" and its last 3,999 characters). `active` is false once the turn has ended. Before the session's first turn: `{"turn": 0, "active": false, "prompt": null, "blocks": []}`. 404 for an unknown session; same ownership rule as the session's other endpoints.
+- **`GET /sessions/:id/live`** returns the live turn as it stands: `{"turn": 7, "active": true|false, "prompt": {…} | null, "blocks": [{"index", "kind", "text", "startedAt", "done", "tool"?}]}`. It keeps the last 30 blocks, each with at most 4,000 characters of text (a cut block is "…" and its last 3,999 characters). `active` is false once the turn has ended. Before the session's first turn: `{"turn": 0, "active": false, "prompt": null, "blocks": []}`. 404 for an unknown session; same ownership rule as the session's other endpoints.
 
 ### "Needs you" push
 
@@ -112,9 +115,11 @@ The watch sends requests; the iPhone app (woken in the background if needed) han
   - `"stop"` → `POST /sessions/:id/cancel` (interrupts the running turn; the turn ends and anything queued is delivered, as usual).
   - `"sendNow"` → `POST /sessions/:id/queue/flush` (interrupts Claude's current step so it reads the queue now, like the phone's Send now).
   - An action also marks the session read.
-- **Full message** (`{"type":"message","id":"s12"}`): fetches `GET /sessions/:id/history?limit=40` and replies `{"text": "<the last assistant message, Markdown as written>"}` (capped at 20,000 characters, cut with "…"), or `{"text": null}` when there is none, or `{"error": "server"}`.
 - **Live** (`{"type":"live","id":"s12"}`): replies `{"live": <GET /sessions/:id/live, as JSON data>}` (or `{"error":"server"}`), and subscribes the watch to that session for 10 seconds from this request. While subscribed, the iPhone app keeps its own WebSocket to the server open and forwards each `live` frame for that session to the watch the moment it arrives, as `{"type":"liveFrame","frame":<the frame's data>}`. The watch repeats the request every 3 seconds while a session's screen is open, which renews the subscription; when it lapses, the iPhone app closes that WebSocket.
-- **Past turns** (`{"type":"turns","id":"s12"}`): fetches `GET /sessions/:id/history?limit=300` and groups it into turns. A turn starts at a main-thread user message (yours, or another session's, with that session's name as `from`) and its reply is Claude's last text before the next turn. It replies `{"turns": [{"prompt": "…", "from": null | "<name>", "reply": "<Markdown>" | null, "at": <date>}]}`, newest first, up to 15, leaving out the newest turn (it's on the session screen). Prompts are capped at 300 characters and replies at 3,000 (cut with "…"). On failure: `{"error": "server"}`.
+- **Turns from history:** these requests read `GET /sessions/:id/history?limit=1000` and group it into turns. A turn starts at a main-thread user message (yours, or another session's, with that session's name as `from`; slash-command echoes, Claude Code's "[Request interrupted…]" markers and the server's restart nudge don't start turns). Its id is that message's event id. Its blocks are Claude's main-thread thinking, text and tool calls in order (subagent output is left out), each with its time; a tool block carries `tool: {"id", "name", "summary"}` (summary: the command, file or pattern, as the server records it). On failure every one of them replies `{"error": "server"}`.
+  - **Prompts** (`{"type":"prompts","id":"s12"}`): replies `{"prompts": [{"id", "text", "from", "at"}]}`, newest first, up to 50, text capped at 200 characters (cut with "…").
+  - **Turn** (`{"type":"turn","id":"s12","turn":"<turn id>" | "latest"}`): replies `{"turn": {"id", "prompt": {"text", "from"}, "at", "blocks": [{"index", "kind", "text", "startedAt", "done": true, "tool"?}]}}` for that turn (`latest` = the newest), or `{"turn": null}` when there's none. Thinking blocks keep at most their last 4,000 characters (starting with "…"), text blocks their first 8,000 (ending with "…"); if the turn is still over 60,000 characters, the oldest thinking is dropped first.
+  - **Tools** (`{"type":"tools","id":"s12","ids":["toolu_01…", …]}`): replies `{"tools": [{"id", "name", "input", "output", "isError"}]}` in the order asked: what the call ran (its command, file path, pattern with its path, URL or query; otherwise its full input as the server records it; at most 1,500 characters) and its result (at most 3,000, cut with "…"; `null` while it's still running).
 - If the iPhone app isn't signed in, every request replies with `error: "signedOut"`.
 
 ### Snapshot
@@ -180,63 +185,67 @@ The watch sends requests; the iPhone app (woken in the background if needed) han
 
 Titled "Read". Every other session (idle, read, no background work, or its process isn't running), in the snapshot's order, with the same two-line rows (no dot). Tapping opens the session.
 
-### Session screen
+### Turn view (the session screen)
 
-One screen that reads like a conversation and never swaps layouts: while Claude works, the latest turn streams in; when it's done, the same turn simply stops growing.
+Tapping a session opens straight into one turn: the one Claude is streaming, or the last completed one. It reads top-down like a short conversation: the prompt first, then the whole turn.
 
 ```
 ┌──────────────────────┐
-│ ‹ Fix deploy     (⟲) │  ← Past turns: small top-bar button
+│ ‹ Fix deploy     (⟲) │  ← History: small title-bar button
 │ ● Working · 2m       │  ← one small status line
 │        ┌───────────┐ │
-│        │ fix the   │ │  ← what started this turn
+│        │ fix the   │ │  ← the prompt that started the turn
 │        │ retry bug │ │
 │        └───────────┘ │
-│ The retry fires      │  ← thinking: muted, streaming
-│ before the token…▌   │
-│ ── worked 41s ──     │  ← a run of tool calls
+│ The retry fires      │  ← thinking: muted
+│ before the token…    │
+│ ▸ Read 3 files · ran │  ← a run of tool calls: tap for what ran
+│   2 commands · 41s   │
 │ Found it: the retry  │  ← Claude's text: full brightness
-│ ignores 401s…        │
+│ ignores 401s…▌       │
 │ QUEUED               │
-│  ┆ use the new token ┆│  ← your queued message
+│  ┆ use the new token ┆│
 │ (■)    (⌨)     (🎤)  │  ← bottom toolbar, always in view
 └──────────────────────┘
 ```
 
-- **The conversation starts at the top** (Richard, 2026-11-11: the important stuff shouldn't need a scroll; the recap, next step and project name aren't that important). Above it there's only:
-  - **Title bar:** the session name, and **Past turns** as a small round button beside it (`clock.arrow.circlepath`), which opens the Past turns screen.
+- **Above the turn** there's only:
+  - **Title bar:** the session name, and **History** as a small round button beside it (`clock.arrow.circlepath`), which opens the History screen.
   - **Status line:** one small muted line: dot, state label (`Needs you`, `Working`, `Idle`, `Starting`, `Restarting`, `Not running`) · age.
-  - The recap and the project name aren't shown on this screen (the recap still decides when Continue appears).
-- **The latest turn:**
-  - **What started it:** the live turn's `prompt` as a right-aligned bubble (raised card colour, 12pt radius) with up to 4 lines; tapping it shows it in full. A message from another session gets a small muted `From <name>` label above the bubble. An attachment-only message reads "Attachment" (muted). No bubble while `prompt` is unknown.
-  - **Feed:** the live turn's blocks in order, growing as Claude writes. **Thinking** in the muted text colour with inline Markdown; **text** in the primary colour with its full formatting (headings, lists, bold, code), rendered like the Last answer screen. A block that's still growing ends with a clay cursor. Each run of consecutive tool blocks is one quiet centred line: `working ⋯ <seconds>` counting up while it runs, then `worked <duration>` (e.g. `worked 41s`, `worked 2m 5s`); commands and file names never show. Long thinking blocks show their last 1,500 characters, starting with "…". While a turn is starting and no block has arrived yet: "Starting…".
-  - **When the live turn has nothing yet** (no turn since the server started): Claude's last message (the snapshot's `lastText`), rendered like the Last answer screen, if there is one.
-  - **Full message** (secondary capsule, `doc.text` icon): under the feed when the turn has ended and its reply was cut (the text starts with "…"), or when the last message is shown instead of the live turn. Opens the Last answer screen.
-- **Queued:** under the feed, when the session's queue isn't empty: a small muted `QUEUED` label, each queued message (oldest first) as a muted bubble with a dashed outline, and "Claude reads these at its next step".
-- **Waiting on you**, under the feed:
+- **Which turn:** while Claude works, the live turn (streaming). Otherwise the newest turn, loaded whole from history (`turn` request, `latest`, retried every 3 seconds while the iPhone can't be reached); until it arrives, the live turn's blocks if it has any, else Claude's last message (the snapshot's `lastText`). When a new turn starts (the live turn's number goes up), the screen clears to that turn.
+- **The prompt** first: a right-aligned bubble (raised card colour, 12pt radius), in full. A message from another session gets a small muted `From <name>` label above it. An attachment-only message reads "Attachment" (muted).
+- **Then the turn, in order, nothing trimmed** beyond the relay's caps:
+  - **Thinking** in the muted text colour with inline Markdown.
+  - **Text** in the primary colour with its full formatting (headings, lists, bold, code).
+  - **Tool runs:** each run of consecutive tool blocks is one tappable line (muted, with a `chevron.right`): what ran, joined with " · ", then its time. What ran counts the run's tools by kind: `Read`/`Grep`/`Glob` → "read N files" / "searched N times"; `Bash` → "ran N commands"; `Edit`/`Write`/`NotebookEdit` → "edited N files"; `WebFetch`/`WebSearch` → "searched the web"; `Agent`/`Task` → "ran N agents"; anything else → its name ("used Playwright"). The first part is capitalised ("Read 3 files · ran 2 commands"). The time is `⋯ 12s` counting up while the run is going, then `41s` (or `2m 5s`). Tapping it opens the Tool run screen for those calls.
+  - A block still being written ends with a clay cursor. While a turn is starting and nothing has arrived yet: "Starting…".
+- **Sending a prompt** (Type or Talk) while Claude isn't working clears the screen at once to your prompt as the first message, with "Starting…" below it, until the new turn arrives. While Claude is working, what you send joins the queue (shown under the turn) and the screen switches when it becomes the next turn.
+- **Queued:** under the turn, when the session's queue isn't empty: a small muted `QUEUED` label, each queued message (oldest first) as a muted bubble with a dashed outline, and "Claude reads these at its next step".
+- **Waiting on you**, under the turn:
   - **Question** (`kind: "question"`): a card per question with its text and its options as rows (radio for single-select, checkbox for multi-select), plus **Other…**, which opens text input (dictation, Scribble or keyboard) and selects Other with that text. **Send** (clay capsule) is enabled once every question has an answer; it sends `answer`. Single-select: the option label (or the Other text). Multi-select: ticked labels in option order, Other text last, joined with ", ".
   - **Plan or tool permission** (`kind: "plan"` / `"tool"`): the request text, then **Approve** (clay capsule) and **Deny** (secondary) buttons.
-- **Continue** (secondary capsule, under the feed): when the session isn't working or waiting and its recap's `nextBy` is `"claude"`.
+- **Continue** (secondary capsule, under the turn): when the session isn't working or waiting and its recap's `nextBy` is `"claude"`.
 - **Bottom toolbar** (the watch's bottom bar, always in view), round buttons:
   - **Stop / Send now** (leading), only while Claude works: `stop.fill` in the danger colour, labelled Stop, sending `stop` when nothing is queued; `paperplane.fill` in clay, labelled Send now, sending `sendNow` when something is queued. Either way Claude's current work is interrupted; with a queue, Claude reads the queued messages next.
   - **Type** (`keyboard`): opens the watch's text input (keyboard, Scribble or dictation); a non-blank result is sent as `reply`.
   - **Talk** (`mic.fill`, clay): see Talk below.
-  - Type and Talk are hidden while a question is pending (answer it with the card). What you send while Claude works joins the queue.
-- **In flight:** a button shows a spinner while its action runs, and the action buttons are disabled meanwhile. Success plays the watch's success haptic and refreshes; failure plays the failure haptic and shows "Couldn't send. Try again." under the feed, keeping any selections.
-- **Following:** while Claude works, the screen opens scrolled to the bottom (the newest line, just above the toolbar) and stays there as Claude writes; when Claude isn't working, it opens at the top, on the start of the latest turn. A turn starting while the screen is open scrolls to the newest line and follows it. On watchOS 11 and later, scrolling it yourself (a drag or the Digital Crown) stops following, and coming to rest at the bottom follows again; a new turn starting follows again too. On watchOS 10 it always follows. The status line and the start of the turn are above, a scroll up.
-- **Push, then poll:** while the screen is open the watch asks the iPhone for the live turn (`live` request) when it opens and every 3 seconds, and applies each pushed `liveFrame` as it arrives. A frame applies only when its `turn` matches and it continues from the blocks the watch has (no gap in `index`); otherwise the watch re-requests the live turn. If no frame has arrived for 1.5 seconds while the turn is active, the watch requests the live turn every second until frames resume. When a turn ends, the watch refreshes so the state and recap catch up.
+  - Type and Talk are hidden while a question is pending (answer it with the card).
+- **In flight:** a button shows a spinner while its action runs, and the action buttons are disabled meanwhile. Success plays the watch's success haptic and refreshes; failure plays the failure haptic and shows "Couldn't send. Try again." under the turn, keeping any selections.
+- **Scrolling:** the screen opens at the top, on the prompt. While Claude writes, the newest line stays in view just above the toolbar (following). On watchOS 11 and later, scrolling it yourself (a drag or the Digital Crown) stops following, and coming to rest at the bottom follows again; a new turn starts at its prompt and follows again. On watchOS 10 it always follows while Claude writes.
+- **Push, then poll:** while the screen is open the watch asks the iPhone for the live turn (`live` request) when it opens and every 3 seconds, and applies each pushed `liveFrame` as it arrives. A frame applies only when its `turn` matches and it continues from the blocks the watch has (no gap in `index`); otherwise the watch re-requests the live turn. If no frame has arrived for 1.5 seconds while the turn is active, the watch requests the live turn every second until frames resume. When a turn ends, the watch refreshes so the state catches up and loads the finished turn whole from history.
 - **Read:** opening the screen marks the session read (and again when an update arrives while it's open).
 - The screen updates in place and goes back to the list if the session ends.
 
-### Past turns
+### History
 
-Titled "Past turns". A spinner while it loads, then the earlier turns, newest first. Each row: what started the turn (muted `From <name>` first for another session's message) in up to 2 lines, then Claude's reply in up to 2 muted lines (or "No reply" when there wasn't one), and the turn's age. Tapping a row opens it: the prompt bubble, then the reply rendered like the Last answer screen. "No earlier turns" when there are none; "Couldn't load past turns" with a Retry button when the request fails or the iPhone isn't reachable.
+Titled "History". A spinner while it loads, then your past prompts (`prompts` request), newest first. Each row: the prompt in up to 2 lines (another session's message starts with a muted "From <name>:") and its age. Tapping one opens that turn in the turn view, read-only: the same prompt and turn rendering (loaded with the `turn` request), with no toolbar and no Stop, Continue or cards. "No prompts yet" when there are none; "Couldn't load history" with a Retry button when the request fails or the iPhone isn't reachable.
 
-### Last answer
+### Tool run
 
-Titled "Last answer". Shows a spinner while it loads, then Claude's last answer in full, rendered for the watch:
-- Headings (`#`…) as bold lines; paragraphs with inline bold, italic, inline code and links; bulleted and numbered list items with their marker and a hanging indent; quotes muted with a bar; code blocks in a small monospaced font on a raised card (wrapping, not scrolling sideways); tables as their rows in a small monospaced font; horizontal rules as a thin divider.
-- Scrolls with the Digital Crown. "No message yet" when there's none; "Couldn't load the message" with a Retry button when the request fails or the iPhone isn't reachable.
+Titled with the run's summary ("Read 3 files · ran 2 commands"). A spinner while it loads (`tools` request for the run's calls), then each call in order:
+- its tool name in a small semibold line, then what it ran (the command, file or pattern) in a small monospaced font;
+- its output in a small monospaced font on a raised card (wrapping, not scrolling sideways), in the danger colour when it was an error; "Running…" while it has no result yet.
+"Couldn't load the tools" with a Retry button when the request fails or the iPhone isn't reachable.
 
 ### Talk
 
@@ -256,8 +265,8 @@ While the app is on screen it refreshes when it appears and every 15 seconds. A 
 ### Formatting
 
 Claude's text keeps its Markdown everywhere on the watch, never shown as raw `**`, `#` or backticks:
-- **Block formatting** (as on the Last answer screen): the last message on the session screen and the Last answer screen.
-- **Inline formatting** (bold, italic, inline code, links): recap fields, question text, option labels, and plan/tool request text.
+- **Block formatting** (headings; paragraphs with inline bold, italic, inline code and links; bulleted and numbered list items with their marker and a hanging indent; quotes muted with a bar; code blocks in a small monospaced font on a raised card, wrapping; tables as their rows in a small monospaced font; horizontal rules as a thin divider): Claude's text in the turn view.
+- **Inline formatting** (bold, italic, inline code, links): thinking, prompts, question text, option labels, and plan/tool request text.
 
 ## Look
 

@@ -1,14 +1,21 @@
 import SwiftUI
 
-/// The live turn as it's written: thinking muted, text bright, tool runs as one quiet line
-/// (docs/plan-watch-app.md → Live view).
-struct LiveFeedView: View {
+/// One turn, top-down: the prompt that started it, then thinking (muted), Claude's text
+/// (formatted) and each run of tools as a tappable summary line
+/// (docs/plan-watch-app.md → Turn view). Used by the session screen and History.
+struct TurnView: View {
+    let sessionId: String
     let turn: LiveTurn?
+    /// Shown as the prompt while the turn's own prompt isn't known yet (a prompt you just sent).
+    var pendingPrompt: String? = nil
 
     var body: some View {
         let items = turn?.feed ?? []
         VStack(alignment: .leading, spacing: 8) {
-            if items.isEmpty, turn?.active == true {
+            if let p = turn?.prompt ?? pendingPrompt.map({ LiveTurn.Prompt(text: $0, from: nil) }) {
+                PromptBubble(prompt: p)
+            }
+            if items.isEmpty, turn?.active == true || pendingPrompt != nil {
                 Text("Starting…").font(.footnote).foregroundStyle(WatchTheme.textMuted)
             }
             ForEach(items) { item in
@@ -20,7 +27,7 @@ struct LiveFeedView: View {
     @ViewBuilder private func row(_ item: LiveTurn.FeedItem) -> some View {
         switch item {
         case .thinking(_, let text, let growing):
-            streamed(LiveFormat.tail(text), color: WatchTheme.textMuted, growing: growing)
+            streamed(text, growing: growing)
         case .text(_, let text, let growing):
             // Claude's text keeps its formatting (headings, bullets) as it streams.
             VStack(alignment: .leading, spacing: 2) {
@@ -30,19 +37,32 @@ struct LiveFeedView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-        case .tools(_, let start, let end, let running):
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                Text(toolLine(start: start, end: end, running: running, now: context.date))
-                    .font(.caption2)
-                    .foregroundStyle(WatchTheme.textMuted)
-                    .frame(maxWidth: .infinity)
+        case .tools(_, let start, let end, let running, let tools):
+            let summary = ToolSummary.describe(tools)
+            let line = TimelineView(.periodic(from: .now, by: 1)) { context in
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text("\(summary) \(toolTime(start: start, end: end, running: running, now: context.date))")
+                        .font(.caption2)
+                        .foregroundStyle(WatchTheme.textMuted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if !tools.isEmpty {
+                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(WatchTheme.textMuted)
+                    }
+                }
+            }
+            if tools.isEmpty {
+                line
+            } else {
+                NavigationLink(value: WatchRoute.toolRun(sessionId, tools.map(\.id), summary)) { line }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Shows what ran and its output")
             }
         }
     }
 
-    private func streamed(_ text: String, color: Color, growing: Bool) -> some View {
-        var s = WatchMarkdown.inline(text)
-        s.foregroundColor = color
+    private func streamed(_ text: String, growing: Bool) -> some View {
+        var s = WatchMarkdown.inline(LiveFormat.tail(text, limit: 4000))
+        s.foregroundColor = WatchTheme.textMuted
         if growing {
             var cursor = AttributedString(" ▍")
             cursor.foregroundColor = WatchTheme.clay
@@ -54,11 +74,33 @@ struct LiveFeedView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// "working ⋯ 12s" while it runs, "worked 41s" after (just "worked" if the end isn't known).
-    private func toolLine(start: Date?, end: Date?, running: Bool, now: Date) -> String {
-        guard let start else { return running ? "working ⋯" : "worked" }
-        if running { return "working ⋯ \(LiveFormat.duration(now.timeIntervalSince(start)))" }
-        guard let end else { return "worked" }
-        return "worked \(LiveFormat.duration(end.timeIntervalSince(start)))"
+    /// "⋯ 12s" while the run is going, "· 41s" after (nothing if the end isn't known).
+    private func toolTime(start: Date?, end: Date?, running: Bool, now: Date) -> String {
+        guard let start else { return running ? "⋯" : "" }
+        if running { return "⋯ \(LiveFormat.duration(now.timeIntervalSince(start)))" }
+        guard let end else { return "" }
+        return "· \(LiveFormat.duration(end.timeIntervalSince(start)))"
+    }
+}
+
+/// The prompt that started a turn: a right-aligned bubble, in full.
+struct PromptBubble: View {
+    let prompt: LiveTurn.Prompt
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 2) {
+            if let from = prompt.from {
+                Text("From \(from)").font(.caption2).foregroundStyle(WatchTheme.textMuted)
+            }
+            Text(prompt.text.isEmpty ? AttributedString("Attachment") : WatchMarkdown.inline(prompt.text))
+                .font(.footnote)
+                .foregroundStyle(prompt.text.isEmpty ? WatchTheme.textMuted : WatchTheme.textPrimary)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(8)
+                .background(WatchTheme.raised, in: RoundedRectangle(cornerRadius: 12))
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .padding(.leading, 16)
     }
 }
