@@ -21,6 +21,7 @@ The watch handles the whole check-in loop without the iPhone leaving your pocket
 | Rows | Two lines (2026-11-07). |
 | Scope | Ship everything at once (2026-11-07). |
 | Complication | Not yet (2026-11-06). |
+| New session | Start one from the watch with a + button in the session list's bottom bar, picking the project from your recent ones; it starts empty and opens its screen, where Compose sends the first message (2026-11-12). |
 | Look | Black background with Claude accents (2026-11-06). |
 | Data path | The watch never talks to the network or holds the server token; the iPhone app relays (2026-11-06). |
 | Full message | A button on the session screen shows Claude's last answer in full, rendered (2026-11-07; replaced 2026-11-12: the turn view shows the whole turn). |
@@ -115,6 +116,8 @@ The watch sends requests; the iPhone app (woken in the background if needed) han
   - `"stop"` → `POST /sessions/:id/cancel` (interrupts the running turn; the turn ends and anything queued is delivered, as usual).
   - `"sendNow"` → `POST /sessions/:id/queue/flush` (interrupts Claude's current step so it reads the queue now, like the phone's Send now).
   - An action also marks the session read.
+- **Projects** (`{"type":"projects"}`): calls `GET /projects` and replies `{"projects": [{"name", "path", "lastUsed"}]}`, most recently used first (projects with no `lastUsed` last, then by name), at most 15. `lastUsed` is seconds since 1970, or absent when unknown. Replies `{"error":"signedOut"}` when not signed in and `{"error":"server"}` when the request fails.
+- **Create** (`{"type":"create","cwd":"/Users/…/proj"}`): calls `POST /sessions` with that `cwd` and replies `{"id":"s85"}` plus a fresh snapshot that includes the new session, or `{"error":"server"}` (with a snapshot) when it fails or the server returns no id.
 - **Live** (`{"type":"live","id":"s12"}`): replies `{"live": <GET /sessions/:id/live, as JSON data>}` (or `{"error":"server"}`), and subscribes the watch to that session for 10 seconds from this request. While subscribed, the iPhone app keeps its own WebSocket to the server open and forwards each `live` frame for that session to the watch the moment it arrives, as `{"type":"liveFrame","frame":<the frame's data>}`. The watch repeats the request every 3 seconds while a session's screen is open, which renews the subscription; when it lapses, the iPhone app closes that WebSocket.
 - **Turns from history:** these requests read `GET /sessions/:id/history?limit=1000` and group it into turns. A turn starts at a main-thread user message (yours, or another session's, with that session's name as `from`; slash-command echoes, Claude Code's "[Request interrupted…]" markers and the server's restart nudge don't start turns). Its id is that message's event id. Its blocks are Claude's main-thread thinking, text and tool calls in order (subagent output is left out), each with its time; a tool block carries `tool: {"id", "name", "summary"}` (summary: the command, file or pattern, as the server records it). On failure every one of them replies `{"error": "server"}`.
   - **Prompts** (`{"type":"prompts","id":"s12"}`): replies `{"prompts": [{"id", "text", "from", "at"}]}`, newest first, up to 50, text capped at 200 characters (cut with "…").
@@ -179,7 +182,27 @@ The watch sends requests; the iPhone app (woken in the background if needed) han
 - **Dot**, the first that applies: blue (filled) = needs you; clay (filled) = working; clay ring (hollow) = background work running; green (filled, `#65BB30`) = unread.
 - **Read row:** `Read · <count>` with a chevron, shown when any read session exists; it opens the Read list.
 - **Footer:** `Updated <time>`, or `iPhone not reachable · updated <time>`, or `Can't reach the Mac · updated <time>`.
+- **New session** (`plus`, a round clay button in the bottom bar, labelled "New session"): opens the New session screen. Shown whenever the list is (a snapshot exists and you're signed in).
 - **States:** no snapshot yet → spinner and "Connecting to iPhone…" (or "iPhone not reachable" once a refresh failed); `signedOut` → "Sign in to MClaude on your iPhone."; no sessions at all → "No sessions".
+
+### New session
+
+```
+┌──────────────────────┐
+│ ‹ New session   9:41 │
+│ mclaude-v1           │
+│   2m                 │
+│ me                   │
+│   1h                 │
+│ dotfiles             │
+│   3d                 │
+└──────────────────────┘
+```
+
+- Titled "New session". A spinner while the projects load (`projects` request), then one row per project: the name (one line, semibold), then when it was last used, muted, in the list's age format (no second line when unknown).
+- **Tapping a project** creates a session there (`create` request). The row shows a spinner and the other rows are disabled meanwhile. Success plays the success haptic and opens the new session's screen in place of this one, so Back returns to the session list. Failure plays the failure haptic and shows "Couldn't start the session. Try again." at the top, and the rows work again.
+- The new session starts empty; its screen shows no turn until you send something with Compose.
+- "No projects" when the list is empty; "Couldn't load projects" with a Retry button when the request fails or the iPhone isn't reachable.
 
 ### Read list
 
@@ -276,4 +299,4 @@ A watchOS 10+ app embedded in the iPhone app (bundle id + `.watchkitapp`), same 
 
 ## Scope
 
-Not in this version: a complication, talking to the hub from the list, starting or ending sessions from the watch, and a recap card on the iPhone.
+Not in this version: a complication, talking to the hub from the list, ending sessions from the watch, and a recap card on the iPhone.

@@ -154,6 +154,38 @@ final class WatchStore: NSObject {
         }
     }
 
+    // MARK: - New session (docs/plan-watch-app.md → New session)
+
+    struct Project: Identifiable, Equatable {
+        let name: String
+        let path: String
+        let lastUsed: Date?
+        var id: String { path }
+    }
+
+    /// Recent projects, most recently used first; nil when the request failed.
+    func projects() async -> [Project]? {
+        guard let reply = await request([WatchSnapshot.requestKey: WatchSnapshot.requestProjects], timeout: 20),
+              let rows = reply["projects"] as? [[String: Any]] else { return nil }
+        return rows.compactMap { row in
+            guard let name = row["name"] as? String, let path = row["path"] as? String else { return nil }
+            return Project(name: name, path: path,
+                           lastUsed: (row["lastUsed"] as? Double).map(Date.init(timeIntervalSince1970:)))
+        }
+    }
+
+    /// Creates a session in `cwd` and applies the fresh snapshot; the new session's id, or nil.
+    func createSession(cwd: String) async -> String? {
+        guard let reply = await request([WatchSnapshot.requestKey: WatchSnapshot.requestCreate, "cwd": cwd],
+                                        timeout: 20) else { return nil }
+        if let data = reply[WatchSnapshot.messageKey] as? Data, let snap = WatchSnapshot.decode(data) {
+            apply(snap, data: data)
+            linkProblem = nil
+        }
+        guard let id = reply["id"] as? String, session(id) != nil else { return nil }
+        return id
+    }
+
     // MARK: - Turns from history (docs/plan-watch-app.md → Relay → Turns from history)
 
     /// Your past prompts, newest first; nil when the request failed.

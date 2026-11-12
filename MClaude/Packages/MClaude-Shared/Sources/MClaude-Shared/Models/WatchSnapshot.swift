@@ -28,6 +28,9 @@ public struct WatchSnapshot: Codable, Sendable, Equatable {
     public static let requestPrompts = "prompts"
     public static let requestTurn = "turn"
     public static let requestTools = "tools"
+    /// New session (docs/plan-watch-app.md → Relay → Projects, Create).
+    public static let requestProjects = "projects"
+    public static let requestCreate = "create"
 
     private static let encoder: JSONEncoder = {
         let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; return e
@@ -180,7 +183,8 @@ public struct WatchSession: Codable, Sendable, Equatable, Identifiable {
     /// How long it has been in its state (detail header).
     public func stateAge(now: Date = Date()) -> String { Self.shortAge(from: since, now: now) }
 
-    private static func shortAge(from date: Date, now: Date) -> String {
+    /// The list's age format: now, 14s, 2m, 3h, 2d.
+    public static func shortAge(from date: Date, now: Date) -> String {
         let s = Int(max(0, now.timeIntervalSince(date)))
         if s < 5 { return "now" }
         if s < 60 { return "\(s)s" }
