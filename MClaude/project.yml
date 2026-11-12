@@ -77,8 +77,9 @@ targets:
         WKCompanionAppBundleIdentifier: com.rsong.mclaude.app
         ITSAppUsesNonExemptEncryption: false
         NSMicrophoneUsageDescription: "MClaude records what you say with Talk and sends it to your Mac to transcribe."
-        # Talk keeps recording when you lower your wrist (docs/plan-watch-app.md → Talk).
-        WKBackgroundModes:
+        # Talk keeps recording when you lower your wrist (docs/plan-watch-app.md → Talk). On watchOS background
+        # audio is UIBackgroundModes; WKBackgroundModes is only for extended runtime sessions (App Store rejects audio there).
+        UIBackgroundModes:
           - audio
     settings:
       DEVELOPMENT_TEAM: Y63FV5M5D9
