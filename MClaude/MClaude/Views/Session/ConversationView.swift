@@ -409,17 +409,31 @@ struct ConversationView: View {
         }
     }
 
-    /// Scroll jump probe, `left_bottom` (telemetry; docs/plan-observability.md → Scroll jump probe):
-    /// still following, the user isn't scrolling, and the bottom sentinel is still off screen 1s
-    /// after it went off. The pin's re-checks are done by 500ms, so they didn't get it back.
-    private func watchLeftBottom() {
+    /// Following, the user isn't scrolling, and the bottom sentinel went off screen: scroll back to
+    /// the bottom (docs/design-claude-uplift.md → Following, Holding the bottom). Ops F-32: after a
+    /// resume and a reload that didn't change the event count, rows settled to new heights, nothing
+    /// re-pinned, and the newest message sat 417pt below the composer. After 150ms (so a one-frame
+    /// layout state can't trigger a scroll), at most every 0.5s. If the bottom is still gone 1s after
+    /// it went off, that's a `left_bottom` jump (telemetry; docs/plan-observability.md → Scroll jump
+    /// probe), and it tries once more.
+    private func watchLeftBottom(_ proxy: ScrollViewProxy) {
         jumpWatch.leftBottomCheck?.cancel()
         jumpWatch.leftBottomCheck = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(1))
-            guard !Task.isCancelled, !sentinelVisible, isNearBottom, !userScrolling,
-                  !jumpWatch.awayOnPurpose else { return }
+            @MainActor func stillGone() -> Bool {
+                !Task.isCancelled && !sentinelVisible && isNearBottom && !userScrolling && !jumpWatch.awayOnPurpose
+            }
+            try? await Task.sleep(for: .milliseconds(150))
+            guard stillGone() else { return }
+            if Date().timeIntervalSince(jumpWatch.lastHealAt) > 0.5 {
+                jumpWatch.lastHealAt = Date()
+                pinToBottom(proxy, animated: false, reason: "hold")
+            }
+            try? await Task.sleep(for: .milliseconds(850))
+            guard stillGone() else { return }
             TranscriptProbe.shared.reportJump(kind: "left_bottom", following: isNearBottom, sentinelVisible: sentinelVisible,
                                               details: ["phase": scrollMotion.phase])
+            jumpWatch.lastHealAt = Date()
+            pinToBottom(proxy, animated: false, reason: "hold_retry")
         }
     }
 
@@ -606,7 +620,7 @@ struct ConversationView: View {
                                 // following; only a user scroll does (scroll phase, iOS 18+).
                                 isNearBottom = false
                             } else {
-                                watchLeftBottom()   // telemetry: still following, bottom gone
+                                watchLeftBottom(proxy)   // still following, bottom gone: get it back
                             }
                         }
                 }
@@ -2704,6 +2718,7 @@ final class ScrollMotion {
 final class JumpWatch {
     var awayOnPurpose = false
     var leftBottomCheck: Task<Void, Never>?
+    var lastHealAt = Date.distantPast
     var drift: CGFloat = 0
     var driftSteps = 0
     var driftStart: Date?
