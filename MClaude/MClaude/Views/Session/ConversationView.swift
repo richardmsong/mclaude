@@ -2723,6 +2723,13 @@ final class JumpWatch {
     var driftSteps = 0
     var driftStart: Date?
     var driftFrom: [String: Double] = [:]
+    var driftFromOffset: CGFloat = 0
+    var driftFromEnd: CGFloat = 0
+    /// The newest geometry (offset, bottom-anchored offset), for confirming a `moved` 0.3s later.
+    var latestOffset: CGFloat = 0
+    var latestEnd: CGFloat = 0
+    var latest: [String: Double] = [:]
+    var confirm: Task<Void, Never>?
 
     func resetDrift() { drift = 0; driftSteps = 0; driftStart = nil }
 }
@@ -2760,6 +2767,7 @@ private struct JumpDetector: ViewModifier {
                 Geometry(offsetY: g.contentOffset.y.rounded(), contentHeight: g.contentSize.height.rounded(),
                          containerHeight: g.containerSize.height.rounded(), insetBottom: g.contentInsets.bottom.rounded())
             } action: { old, new in
+                watch.latestOffset = new.offsetY; watch.latestEnd = new.end; watch.latest = new.dict
                 let moved = new.offsetY - old.offsetY
                 guard moved != 0 else { return }   // offset stayed put (content changed around it)
                 guard !motion.userMoving,
@@ -2772,15 +2780,31 @@ private struct JumpDetector: ViewModifier {
                 guard abs(unexplained) >= 1 else { return }
                 let now = Date()
                 if let start = watch.driftStart, now.timeIntervalSince(start) > Self.window { watch.resetDrift() }
-                if watch.driftStart == nil { watch.driftStart = now; watch.driftFrom = old.dict }
+                if watch.driftStart == nil {
+                    watch.driftStart = now; watch.driftFrom = old.dict
+                    watch.driftFromOffset = old.offsetY; watch.driftFromEnd = old.end
+                }
                 watch.drift += unexplained
                 watch.driftSteps += 1
-                guard abs(watch.drift) > Self.threshold else { return }
+                guard abs(watch.drift) > Self.threshold, watch.confirm == nil else { return }
+                // Only a move that lasts: SwiftUI can hand over a one-pass geometry that never
+                // reaches the screen (Ops F-33: 1810pt "moved" while the UIScrollView never left
+                // its offset, during a hold-to-talk start). Check again 0.3s later.
                 let seconds = now.timeIntervalSince(watch.driftStart ?? now)
-                TranscriptProbe.shared.reportJump(kind: "moved", following: following(), sentinelVisible: sentinelVisible(),
-                                                  details: ["moved_pt": Double(watch.drift), "duration_s": seconds,
-                                                            "steps": watch.driftSteps, "phase": motion.phase,
-                                                            "start": watch.driftFrom, "now": new.dict])
+                let steps = watch.driftSteps, from = watch.driftFrom
+                let fromOffset = watch.driftFromOffset, fromEnd = watch.driftFromEnd
+                watch.confirm = Task { @MainActor in
+                    defer { watch.confirm = nil }
+                    try? await Task.sleep(for: .milliseconds(300))
+                    guard !Task.isCancelled, !motion.userMoving,
+                          now.timeIntervalSince(TranscriptProbe.shared.lastAppScrollAt) > 0 else { return }
+                    let lasting = (watch.latestOffset - fromOffset) - (watch.latestEnd - fromEnd)
+                    guard abs(lasting) > Self.threshold else { return }
+                    TranscriptProbe.shared.reportJump(kind: "moved", following: following(), sentinelVisible: sentinelVisible(),
+                                                      details: ["moved_pt": Double(lasting), "duration_s": seconds,
+                                                                "steps": steps, "phase": motion.phase,
+                                                                "start": from, "now": watch.latest])
+                }
                 watch.resetDrift()
             }
         } else {
