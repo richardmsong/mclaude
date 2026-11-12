@@ -418,7 +418,8 @@ struct ConversationView: View {
             try? await Task.sleep(for: .seconds(1))
             guard !Task.isCancelled, !sentinelVisible, isNearBottom, !userScrolling,
                   !jumpWatch.awayOnPurpose else { return }
-            TranscriptProbe.shared.reportJump(kind: "left_bottom", following: isNearBottom, sentinelVisible: sentinelVisible)
+            TranscriptProbe.shared.reportJump(kind: "left_bottom", following: isNearBottom, sentinelVisible: sentinelVisible,
+                                              details: ["phase": scrollMotion.phase])
         }
     }
 
@@ -708,7 +709,7 @@ struct ConversationView: View {
                 withAnimation { proxy.scrollTo(newId, anchor: .topLeading) }
             }
             // Scroll jump probe, `moved` (telemetry; never changes the screen)
-            .modifier(JumpDetector(isMoving: { scrollMotion.moving },
+            .modifier(JumpDetector(motion: scrollMotion, watch: jumpWatch,
                                    following: { isNearBottom }, sentinelVisible: { sentinelVisible }))
             .overlay(alignment: .bottom) {
                 // Separate view so only the pill (not the whole timeline) re-renders when the
@@ -2678,25 +2679,37 @@ extension ConversationView {
 final class ScrollMotion {
     var moving = false
     var stoppedAt = Date.distantPast
+    /// The user is dragging or flinging (not a scroll animation).
+    var userMoving = false
+    /// The current scroll phase, for the jump probe's reports (telemetry).
+    var phase = "idle"
     /// Moving, or stopped within the last 0.35s: the tap that stops a fling lands in this window.
     var isSettling: Bool { moving || Date().timeIntervalSince(stoppedAt) < 0.35 }
 }
 
 /// Scroll jump probe state (telemetry). `awayOnPurpose`: the app scrolled away from the bottom
 /// itself (a pending question, a finding), so leaving the bottom isn't a jump until following
-/// resumes or the user scrolls.
+/// resumes or the user scrolls. `drift`: the `moved` kind's running count.
 @MainActor
 final class JumpWatch {
     var awayOnPurpose = false
     var leftBottomCheck: Task<Void, Never>?
+    var drift: CGFloat = 0
+    var driftSteps = 0
+    var driftStart: Date?
+    var driftFrom: [String: Double] = [:]
+
+    func resetDrift() { drift = 0; driftSteps = 0; driftStart = nil }
 }
 
 /// Scroll jump probe, `moved` (iOS 18+; docs/plan-observability.md → Scroll jump probe): the
-/// offset changes by more than 300pt in one step while the list isn't moving and the app hasn't
-/// scrolled in the last 0.8s, and bottom anchoring doesn't explain it (the change in content
-/// height + bottom inset − visible height, within 300pt). Only observes.
+/// offset moves more than 300pt within 3s, in one jump or as a slide, while the user isn't
+/// dragging or flinging and the app hasn't scrolled in the last 0.8s. Each step counts only for
+/// what bottom anchoring doesn't explain (its offset change minus the change in content height +
+/// bottom inset − visible height). Only observes.
 private struct JumpDetector: ViewModifier {
-    let isMoving: () -> Bool
+    let motion: ScrollMotion
+    let watch: JumpWatch
     let following: () -> Bool
     let sentinelVisible: () -> Bool
 
@@ -2714,6 +2727,7 @@ private struct JumpDetector: ViewModifier {
     }
 
     static let threshold: CGFloat = 300
+    static let window: TimeInterval = 3
 
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
@@ -2722,13 +2736,27 @@ private struct JumpDetector: ViewModifier {
                          containerHeight: g.containerSize.height.rounded(), insetBottom: g.contentInsets.bottom.rounded())
             } action: { old, new in
                 let moved = new.offsetY - old.offsetY
-                guard abs(moved) > Self.threshold,
-                      abs(moved - (new.end - old.end)) > Self.threshold,
-                      old.contentHeight > old.containerHeight,   // not the first layout
-                      !isMoving(),
-                      Date().timeIntervalSince(TranscriptProbe.shared.lastAppScrollAt) > 0.8 else { return }
+                guard moved != 0 else { return }   // offset stayed put (content changed around it)
+                guard !motion.userMoving,
+                      Date().timeIntervalSince(TranscriptProbe.shared.lastAppScrollAt) > 0.8,
+                      old.contentHeight > old.containerHeight else {   // not the first layout
+                    watch.resetDrift()
+                    return
+                }
+                let unexplained = moved - (new.end - old.end)
+                guard abs(unexplained) >= 1 else { return }
+                let now = Date()
+                if let start = watch.driftStart, now.timeIntervalSince(start) > Self.window { watch.resetDrift() }
+                if watch.driftStart == nil { watch.driftStart = now; watch.driftFrom = old.dict }
+                watch.drift += unexplained
+                watch.driftSteps += 1
+                guard abs(watch.drift) > Self.threshold else { return }
+                let seconds = now.timeIntervalSince(watch.driftStart ?? now)
                 TranscriptProbe.shared.reportJump(kind: "moved", following: following(), sentinelVisible: sentinelVisible(),
-                                                  details: ["moved_pt": Double(moved), "before": old.dict, "after": new.dict])
+                                                  details: ["moved_pt": Double(watch.drift), "duration_s": seconds,
+                                                            "steps": watch.driftSteps, "phase": motion.phase,
+                                                            "start": watch.driftFrom, "now": new.dict])
+                watch.resetDrift()
             }
         } else {
             content
@@ -2751,6 +2779,8 @@ private struct UserScrollPhaseTracking: ViewModifier {
                 if let m = scrollMotion {
                     if m.moving && !moving { m.stoppedAt = Date() }
                     m.moving = moving
+                    m.userMoving = isUser
+                    m.phase = "\(new)"
                 }
                 userScrolling = isUser
                 if new == .interacting && old != .interacting { onUserScrollStarted() }
