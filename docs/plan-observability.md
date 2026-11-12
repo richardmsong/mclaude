@@ -139,7 +139,7 @@ Richard, 2026-11-08: "catch whenever the screen is blank. I'm seeing it quite of
   - a `kind`, also as a record attribute: `rows_offscreen` when the session has events (rows exist and none is on screen), `not_loaded` when it has none yet (its first load is in flight or failed)
   - at most one report per 2 minutes **for each kind**, so a slow first load can't use up the report for a rendering blank right after it (F-8: a send-time blank with 200 events went unreported 27 s after a `not_loaded` one)
 - **When rows come back:** a `transcript.unblanked` record with how long the screen was blank, its `kind`, and whether it was reported. Every episode, reported or not, carries a body: the scroll view's state read when the blank was confirmed (same fields as the report) and again when rows came back, and all the ring buffers as of that moment.
-- **Scroll reasons:** each `pin` entry in the scrolls ring says why it ran: `send` (the user sent a message), `queue` (a sent message landed in the server queue), `events` (the event count changed), or `first_load` (0 → N). The scrolls ring also records each time the overscroll recovery sees the list go past the end of its content or come back (`past_end`, with whether the app was active), and each recovery it skips (`overscroll_skipped`, with why).
+- **Scroll reasons:** each `pin` entry in the scrolls ring says why it ran: `send` (the user sent a message), `queue` (a sent message landed in the server queue), `events` (the event count changed), `first_load` (0 → N), or `open` (the session opened with its events already in memory). The scrolls ring also records each time the overscroll recovery sees the list go past the end of its content or come back (`past_end`, with whether the app was active), and each recovery it skips (`overscroll_skipped`, with why).
 - **Saved-copy restores** (docs/design-claude-uplift.md → Saved transcripts) go in the loads ring as `disk_restore`, with the event count and how long the read took. **Older-history pages** go there too, as `history_start` (with the page size) and `history_end` (events added, duration).
 - **Diagnostics** (added 2026-11-09, Ops findings F-2/F-5: 14 of 20 reports were false alarms, with the rows on screen, and 6 were real blanks; the earlier data couldn't tell them apart). They only observe; what counts as blank is unchanged.
   - The report carries `visible_instances` (instances whose last visibility is on, appeared or not) and `live_instances` (appeared and not disappeared), with up to 10 examples each. No live instances mean the list built nothing; live instances that are all off mean rows are built and off screen.
@@ -148,6 +148,24 @@ Richard, 2026-11-08: "catch whenever the screen is blank. I'm seeing it quite of
   - A `scene` ring: app active, inactive, background and foreground changes.
   - Whether the bottom sentinel is on screen (`bottom_sentinel_visible`).
   - `mclaude.rule.screenshot` carries `captured_at`, the phone's capture time. The screenshot is drawn at the report; the server's file name is the upload time.
+- **It never changes the screen.**
+
+## Scroll jump probe
+
+Richard, 2026-11-12: "I want telemetry to throw whenever it happened" and "We should have telemetry and findings for scrolling bugs. I'm seeing a lot of them pop up." It started with the Weekly Errands transcript, which kept landing about 30 rows above the latest message.
+
+- **What counts as a jump** (iOS 18+; scroll phase and scroll geometry aren't available on 17). Two kinds:
+  - `left_bottom`: the transcript is following the bottom (docs/design-claude-uplift.md → Following), the user isn't scrolling, and the bottom sentinel has been off screen for 1 s. The pin's re-checks run within 500 ms, so a sentinel still off at 1 s means they didn't get it back. Not counted after the app itself scrolled away on purpose (a pending question or a finding brought into view), until following resumes.
+  - `moved`: the scroll offset changes by more than 300 pt in one step while the list isn't moving (no drag, fling or scroll animation) and no app scroll ran in the last 0.8 s, and the change isn't explained by bottom anchoring. "Explained" means it's within 300 pt of the change in content height plus bottom inset minus visible height. That covers the keyboard opening, rows above settling to their real heights, and new content below while following.
+- **Every app scroll is noted** in the scrolls ring, with its source. That ring is also how the probe tells the app's own scrolls from jumps it didn't ask for.
+- **On a jump:** one `mclaude.rule.broken` record with rule `transcript_jump` and a `kind` attribute (`left_bottom` or `moved`), carrying:
+  - the session ID, event count, time since the session was opened, whether it was following, and whether the bottom sentinel is on screen
+  - for `moved`: the offset before and after, and the content height, visible height and bottom inset before and after
+  - the scroll view's state at that moment (same fields as the blank report)
+  - all the ring buffers
+  - a screenshot, as for the other probes
+  - at most one report per 2 minutes for each kind
+- Like every rule break, it opens an Ops finding (Ops session → Triggers).
 - **It never changes the screen.**
 
 ## Queue delivery
@@ -294,7 +312,7 @@ Decided by Richard, 2026-11-08: all four. Only live data counts, using the same 
 
 | Kind | Records |
 |---|---|
-| `rule` | `mclaude.rule.broken` (composer_desync, transcript_misaligned, transcript_blank, any future rule) |
+| `rule` | `mclaude.rule.broken` (composer_desync, transcript_misaligned, transcript_blank, transcript_jump, any future rule) |
 | `stall` | `mclaude.app.stall` with `duration_ms` ≥ 1000 |
 | `crash` | `mclaude.app.exception`, `mclaude.app.crash`, `mclaude.app.unclean_exit`; `mclaude.process.exited` with `mclaude.expected` = false; `mclaude.process.restart_scheduled`; server request spans with a 5xx status |
 | `model` | Claude Code `api_error` events, and errored `claude_code.llm_request` spans |
