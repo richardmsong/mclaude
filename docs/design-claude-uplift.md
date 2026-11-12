@@ -180,8 +180,20 @@ Added 2026-11-04 (Richard). Everything Claude does in a turn used to be spelled 
   - **Foreground commands get no card.** stdout tracks a long foreground Bash command as a task too (`task_started` with `"is_backgrounded":false`). It sends a `task_notification` when the command ends, but Claude only gets the tool result, and the transcript has no notification. Those notifications are skipped, unless a `task_updated` later moves the task to the background.
   - The event doesn't start a turn on the server. The notification only says the task ended, and Claude picks it up at its next step.
   - **Mid-turn replay:** if Claude takes the notification during a running turn, stdout also replays it as a `<task-notification>` user line (with extra `note`/`usage` tags). The server counts the cards it has shown per task id. It removes one replayed block per counted card (an agent can notify more than once), and drops the replayed event if nothing else is left. The turn and status still update as for any user line. A notification taken while idle starts a new turn and isn't replayed.
+- **Subagent report cards** (Richard, 2026-11-12: "Subagent handbacks should be nicely rendered"). Claude Code also delivers a finished background agent's final report to the session as an `<agent-message from="<agent id>">…</agent-message>` user line. The app parses it like task notifications, so live and history look the same.
+  - **Two forms.** When the session is idle, the user line is `Another Claude session sent a message:`, then the tag, then a trailer paragraph starting `That "other Claude session" is an agent working inside this same session` (or `This came from another Claude session`). When the report arrives mid-turn, the line is the bare tag. The wrapper line and the trailer aren't shown. Any other text outside the tags shows as a normal user bubble after the cards.
+  - **Hand-back body.** A body whose first line starts `[Subagent hand-back]` is a report. The frame paragraph (up to and including `The report follows:`) is dropped. Each report line loses the 2-space indent the harness adds, leading `[harness: …]` note lines are dropped, and neutralized `<\` shows as `<`. Any other body is shown as is, with the header "Message from <from>".
+  - **One card per finished agent.** The `<task-notification>` whose `task-id` equals the tag's `from` gives the card its status icon and description (`Agent "<description>" finished` → `<description>`). That notification's own Background task card is hidden. A notification event with nothing else left isn't shown at all. History usually has no such notification: Claude Code enqueues it and removes it again once the hand-back is delivered. Then the description comes from the Agent call whose tool result names the agent (`agentId: <id>`), and the icon is a success `checkmark.circle`. With neither, the card reads "Subagent report" with no description.
+  - **Card:** same container as the Background task card (sunken bg, small radius, 10/8 padding, full width).
+    - Header row: the status icon, then "Subagent report" (footnote, muted) over the description (caption, text-secondary, up to 2 lines), then a muted chevron (down when collapsed, up when expanded).
+    - Collapsed: the report's first lines as inline markdown in sans 13, text-secondary, up to 4 lines with a trailing ellipsis.
+    - Expanded: the full report rendered like assistant text (headers, lists, code blocks, tables), range-selectable, with the transcript's long-text cut.
+    - Taps: a tap on the header or the collapsed preview toggles it. Taps inside the expanded report don't collapse it. Long-press on the header: **Copy report**.
+    - Starts collapsed. The expanded state lasts while the session is on screen. Export shows it collapsed.
+    - VoiceOver: "Subagent report, <description>, <status>", then the preview; hint "Shows the full report" / "Collapses the report".
+  - The card is a turn boundary, like any user line, and is never folded.
 - **Always visible, never folded:**
-  - user messages and task-notification cards
+  - user messages, task-notification cards and subagent report cards
   - thinking blocks
   - AskUserQuestion blocks
   - Blocked cards (auto mode denials, see Permissions (auto mode))
