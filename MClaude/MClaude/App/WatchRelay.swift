@@ -38,6 +38,10 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
             handleHistory(type!, message, replyHandler: replyHandler); return
         }
         if type == WatchSnapshot.requestProjects { handleProjects(replyHandler: replyHandler); return }
+        if type == WatchSnapshot.requestTalkChunk || type == WatchSnapshot.requestTalkSend
+            || type == WatchSnapshot.requestTalkCancel {
+            handleTalk(type!, message, replyHandler: replyHandler); return
+        }
         guard type == WatchSnapshot.requestRefresh || type == WatchSnapshot.requestAction
                 || type == WatchSnapshot.requestMarkRead || type == WatchSnapshot.requestCreate else {
             replyHandler([:]); return
@@ -183,6 +187,104 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
     private func create(_ cwd: String?) async -> String? {
         guard let client = client(), let cwd, !cwd.isEmpty else { return nil }
         return (try? await client.createSession(cwd: cwd)) ?? nil
+    }
+
+    // MARK: - Talk (docs/plan-watch-app.md → Relay → Talk)
+
+    /// A talk chunk, send or cancel from the watch, answered as soon as the server replies. Each
+    /// runs in its own background task, so they keep going while the iPhone is in a pocket.
+    private func handleTalk(_ type: String, _ message: [String: Any], replyHandler: @escaping ([String: Any]) -> Void) {
+        guard let client = client() else { replyHandler(["error": WatchSnapshot.Failure.signedOut.rawValue]); return }
+        guard let id = message["id"] as? String, let talk = message["talk"] as? String else {
+            replyHandler(["error": "server"]); return
+        }
+        let task = UIApplication.shared.beginBackgroundTask(withName: "watch-talk")
+        Task {
+            defer { if task != .invalid { UIApplication.shared.endBackgroundTask(task) } }
+            switch type {
+            case WatchSnapshot.requestTalkChunk:
+                await relayChunk(client, id: id, talk: talk, message: message, replyHandler: replyHandler)
+            case WatchSnapshot.requestTalkSend:
+                await relaySend(client, id: id, talk: talk, message: message, replyHandler: replyHandler)
+            default:
+                try? await client.talkCancel(sessionId: id, talkId: talk)
+                TalkProbe.shared.ended(talkId: talk, sessionId: id, outcome: "cancelled",
+                                       info: message["info"] as? [String: Any], finalText: "", server: "")
+                replyHandler([:])
+            }
+        }
+    }
+
+    /// Posts each chunk in the message to the server, in order. Replies with the transcript and
+    /// `through` from the last one the server took, and every seq it took.
+    private func relayChunk(_ client: APIClient, id: String, talk: String, message: [String: Any],
+                            replyHandler: @escaping ([String: Any]) -> Void) async {
+        let chunks = (message["chunks"] as? [[String: Any]] ?? []).compactMap { c -> (Int, Data)? in
+            guard let seq = c["seq"] as? Int, let audio = c["audio"] as? Data else { return nil }
+            return (seq, audio)
+        }
+        let background = await MainActor.run { UIApplication.shared.applicationState == .background }
+        var delivered: [Int] = []
+        var text = ""
+        var through = -1
+        var failure: String?
+        for (seq, audio) in chunks {
+            let started = Date()
+            do {
+                let (status, data) = try await client.talkAudio(sessionId: id, talkId: talk, seq: seq, audio: audio)
+                TalkProbe.shared.chunk(talkId: talk, sessionId: id, seq: seq, bytes: audio.count, background: background,
+                                       ms: Int(Date().timeIntervalSince(started) * 1000), status: status, error: nil)
+                if status == 200 {
+                    let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+                    delivered.append(seq)
+                    text = json["text"] as? String ?? text
+                    through = json["through"] as? Int ?? through
+                } else if status == 501 {
+                    replyHandler(["error": "unsupported"]); return
+                } else {
+                    failure = "server"
+                }
+            } catch {
+                TalkProbe.shared.chunk(talkId: talk, sessionId: id, seq: seq, bytes: audio.count, background: background,
+                                       ms: Int(Date().timeIntervalSince(started) * 1000), status: nil, error: error)
+                failure = "server"
+            }
+        }
+        if let failure { replyHandler(["error": failure, "delivered": delivered]); return }
+        replyHandler(["text": text, "through": through, "delivered": delivered])
+    }
+
+    private func relaySend(_ client: APIClient, id: String, talk: String, message: [String: Any],
+                           replyHandler: @escaping ([String: Any]) -> Void) async {
+        let chunks = message["chunks"] as? Int ?? 0
+        let info = message["info"] as? [String: Any]
+        _ = await markRead(id)   // like an action
+        let started = Date()
+        do {
+            let (status, data) = try await client.talkSend(sessionId: id, talkId: talk, chunks: chunks)
+            let roundTrip = Int(Date().timeIntervalSince(started) * 1000)
+            let body = String(data: data, encoding: .utf8) ?? ""
+            let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+            if status == 200 {
+                let text = json["text"] as? String ?? ""
+                let outcome = json["status"] as? String ?? "sent"
+                TalkProbe.shared.ended(talkId: talk, sessionId: id, outcome: outcome, info: info, finalText: text,
+                                       server: body, sendRoundTripMs: roundTrip)
+                var reply: [String: Any] = ["ok": true, "text": text, "status": outcome]
+                reply[WatchSnapshot.messageKey] = (await buildSnapshot()).encoded() ?? Data()
+                replyHandler(reply)
+            } else if status == 409, let missing = json["missing"] as? [Int] {
+                TalkProbe.shared.sendAttempt(talkId: talk, sessionId: id, info: info, status: status, body: body, failed: false)
+                replyHandler(["ok": false, "missing": missing])
+            } else {
+                TalkProbe.shared.sendAttempt(talkId: talk, sessionId: id, info: info, status: status, body: body, failed: true)
+                replyHandler(["ok": false, "error": "server"])
+            }
+        } catch {
+            TalkProbe.shared.sendAttempt(talkId: talk, sessionId: id, info: info, status: nil,
+                                         body: String(describing: error), failed: true)
+            replyHandler(["ok": false, "error": "server"])
+        }
     }
 
     // MARK: - Turns from history (docs/plan-watch-app.md → Relay → Turns from history)

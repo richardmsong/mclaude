@@ -25,7 +25,8 @@ The watch handles the whole check-in loop without the iPhone leaving your pocket
 | Look | Black background with Claude accents (2026-11-06). |
 | Data path | The watch never talks to the network or holds the server token; the iPhone app relays (2026-11-06). |
 | Full message | A button on the session screen shows Claude's last answer in full, rendered (2026-11-07; replaced 2026-11-12: the turn view shows the whole turn). |
-| Talk | Talk to the session on its screen, transcribed on the watch with Apple's dictation; tapping Done in dictation is fine (2026-11-07). One compose button opens the system text input, which offers dictation, keyboard and Scribble; current watchOS always shows that picker, so separate Type and Talk buttons did the same thing (2026-11-12). No private APIs to force dictation. |
+| Compose | One compose button opens the system text input, which offers dictation, keyboard and Scribble; current watchOS always shows that picker (2026-11-12). No private APIs to force dictation. |
+| Talk | Talk to the session on its screen: tap to start recording, your words appear as you speak, tap Send to send (2026-11-12). The watch records; the Mac transcribes. watchOS dictation drops everything before your last pause when you tap Done, even though its screen showed it all (Apple's Messages app has the same bug), and an iPhone app can't run speech recognition reliably while it's in your pocket, so neither does the transcribing. It has to work with the iPhone locked in a pocket. Compose stays beside it (2026-11-12). |
 | Live view | While a session works, follow its train of thought: Claude's thinking and text as they're written, not its commands. As little delay as possible, pushed rather than polled (2026-11-10). |
 | Session screen | One conversation-style screen that never swaps layouts: the latest turn (what started it, then Claude's thinking and reply) streams in while Claude works and simply stops growing when it's done, with the recap as one line on top and a Past turns button to review earlier turns (2026-11-11: the swap between the recap and the live feed was "jarring/disjointed"; replaced 2026-11-12 by the turn view). |
 | List summary | No summary line of counts at the top of the list (2026-11-11: "I don't even like that one unread message. I don't really care."). |
@@ -87,6 +88,17 @@ The server passes on Claude's main-thread thinking and text while a turn runs, f
 - **What started the turn:** the live turn also carries `prompt`, the turn's first main-thread user message: `{"text": "…", "from": null}` for your message, or `{"text": "…", "from": "<peer session name>"}` for a message from another session. The text is what was typed (uploaded file paths removed), at most 1,000 characters (cut with "…"). It's `null` until that message arrives. A message that was only an attachment has empty `text`. A frame carries `"prompt"` once, in the first frame after it's known. A peer's name is the one the viewer would see for that session (its MClaude name if they can see it, otherwise its last known name, or "Another session").
 - **`GET /sessions/:id/live`** returns the live turn as it stands: `{"turn": 7, "active": true|false, "prompt": {…} | null, "blocks": [{"index", "kind", "text", "startedAt", "done", "tool"?}]}`. It keeps the last 30 blocks, each with at most 4,000 characters of text (a cut block is "…" and its last 3,999 characters). `active` is false once the turn has ended. Before the session's first turn: `{"turn": 0, "active": false, "prompt": null, "blocks": []}`. 404 for an unknown session; same ownership rule as the session's other endpoints.
 
+### Talk (voice from the watch)
+
+A **talk** is one recording from the watch's Talk screen, identified by a talk id the watch makes up (a UUID). The server transcribes it while it's recorded and sends the transcript to the session when you tap Send. Same ownership rule as the session's other endpoints; 404 for an unknown session.
+
+- **Audio:** 16 kHz mono, 8-bit G.711 μ-law, in numbered chunks (`seq` from 0, about half a second each). Chunks may arrive out of order or twice; the server puts them in order and ignores a chunk it already has.
+- **Transcription:** on the Mac, with Apple's on-device long-form dictation (punctuation on, the server's language), with live results while you speak. Pauses don't end it. The speech model is installed when the server starts if it's missing. The transcript is the finished segments joined in order (a space between them unless the next starts with punctuation), followed by the segment still being heard.
+- **`POST /sessions/:id/talk/:talkId/audio?seq=<n>`**, body: one chunk's bytes (at most 64 KB). The first chunk of a talk id starts the talk. Replies `{"text": "<transcript so far>", "through": <the highest seq with every chunk up to it received; -1 before chunk 0>}`. 409 once the talk was sent or cancelled; 413 for a body over 64 KB or audio past 10 minutes; 501 when this Mac can't transcribe (macOS before 26, or no speech model for the language).
+- **`POST /sessions/:id/talk/:talkId/send`**, body `{"chunks": <how many the watch recorded>}`: waits up to 3 seconds for any missing chunk. Still missing → 409 `{"missing": [<seq>, …]}` and the talk stays open. Otherwise it finishes the transcription and sends the transcript to the session exactly like `POST /sessions/:id/input` (queued while Claude works). Replies `{"text": "…", "status": "sent" | "queued", "queueId"?}`, or `{"text": "", "status": "empty"}` without sending anything when nothing was heard. Sending a talk again replies with the same result without sending twice (the result is kept for 2 minutes).
+- **`DELETE /sessions/:id/talk/:talkId`** discards the talk.
+- A talk with no new chunk and no send for 60 seconds is discarded.
+
 ### "Needs you" push
 
 When a session starts waiting on a question, a plan approval or a tool permission, the server sends a push to the registered devices: title = the session name, body = the question text (first question), "Approve the plan?", or "Allow <tool>?". The payload carries `sessionId`, like the long-turn push. One push per pending request. The existing long-turn push is unchanged. An auto-mode block sends a separate "Blocked: …" push (docs/design-claude-uplift.md → Permissions (auto mode)); it doesn't make the session wait, so it isn't a "needs you" push. On the iPhone, the banner is suppressed when that session is on screen (existing rule). The push mirrors to the watch.
@@ -123,6 +135,10 @@ The watch sends requests; the iPhone app (woken in the background if needed) han
   - **Prompts** (`{"type":"prompts","id":"s12"}`): replies `{"prompts": [{"id", "text", "from", "at"}]}`, newest first, up to 50, text capped at 200 characters (cut with "…").
   - **Turn** (`{"type":"turn","id":"s12","turn":"<turn id>" | "latest"}`): replies `{"turn": {"id", "prompt": {"text", "from"}, "at", "blocks": [{"index", "kind", "text", "startedAt", "done": true, "tool"?}]}}` for that turn (`latest` = the newest), or `{"turn": null}` when there's none. Thinking blocks keep at most their last 4,000 characters (starting with "…"), text blocks their first 8,000 (ending with "…"); if the turn is still over 60,000 characters, the oldest thinking is dropped first.
   - **Tools** (`{"type":"tools","id":"s12","ids":["toolu_01…", …]}`): replies `{"tools": [{"id", "name", "input", "output", "isError"}]}` in the order asked: what the call ran (its command, file path, pattern with its path, URL or query; otherwise its full input as the server records it; at most 1,500 characters) and its result (at most 3,000, cut with "…"; `null` while it's still running).
+- **Talk** (Server → Talk above). Each is answered as it arrives, also when the iPhone app was woken in the background for it:
+  - **Chunks** (`{"type":"talkChunk","id":"s12","talk":"<talk id>","chunks":[{"seq":3,"audio":<bytes>}, …]}`, up to 4, in order): `POST /sessions/:id/talk/:talkId/audio?seq=<n>` for each, one after another; replies `{"text", "through", "delivered": [<seq>, …]}` (the transcript and `through` from the last chunk the server took, and every seq it took), or `{"error": "unsupported"}` on a 501, or `{"error": "server", "delivered": [<seq>, …]}` when any failed.
+  - **Send** (`{"type":"talkSend","id":"s12","talk":"<talk id>","chunks":24,"info":{…}}`): `POST /sessions/:id/talk/:talkId/send`; replies `{"ok": true, "text", "status"}` plus a fresh snapshot, `{"ok": false, "missing": [<seq>, …]}` on a 409, or `{"ok": false, "error": "server"}`. It also marks the session read, like an action. `info` is the watch's record of the talk, which the iPhone app logs (docs/plan-observability.md → Voice input).
+  - **Cancel** (`{"type":"talkCancel","id":"s12","talk":"<talk id>","info":{…}}`): `DELETE /sessions/:id/talk/:talkId`; replies `{}`.
 - If the iPhone app isn't signed in, every request replies with `error: "signedOut"`.
 
 ### Snapshot
@@ -228,7 +244,7 @@ Tapping a session opens straight into one turn: the one Claude is streaming, or 
 │ ignores 401s…▌       │
 │ QUEUED               │
 │  ┆ use the new token ┆│
-│ (■)    (⌨)     (🎤)  │  ← bottom toolbar, always in view
+│ (■)    (⌨)     (🎤)  │  ← bottom toolbar: Stop, Compose, Talk
 └──────────────────────┘
 ```
 
@@ -242,7 +258,7 @@ Tapping a session opens straight into one turn: the one Claude is streaming, or 
   - **Text** in the primary colour with its full formatting (headings, lists, bold, code).
   - **Tool runs:** each run of consecutive tool blocks is one tappable line (muted, with a `chevron.right`): what ran, joined with " · ", then its time. What ran counts the run's tools by kind: `Read`/`Grep`/`Glob` → "read N files" / "searched N times"; `Bash` → "ran N commands"; `Edit`/`Write`/`NotebookEdit` → "edited N files"; `WebFetch`/`WebSearch` → "searched the web"; `Agent`/`Task` → "ran N agents"; anything else → its name ("used Playwright"). The first part is capitalised ("Read 3 files · ran 2 commands"). The time is `⋯ 12s` counting up while the run is going, then `41s` (or `2m 5s`). Tapping it opens the Tool run screen for those calls.
   - A block still being written ends with a clay cursor. While a turn is starting and nothing has arrived yet: "Starting…".
-- **Sending a prompt** (the compose button) while Claude isn't working clears the screen at once to your prompt as the first message, with "Starting…" below it, until the new turn arrives. While Claude is working, what you send joins the queue (shown under the turn) and the screen switches when it becomes the next turn.
+- **Sending a prompt** (Compose or Talk) while Claude isn't working clears the screen at once to your prompt as the first message, with "Starting…" below it, until the new turn arrives. While Claude is working, what you send joins the queue (shown under the turn) and the screen switches when it becomes the next turn.
 - **Queued:** under the turn, when the session's queue isn't empty: a small muted `QUEUED` label, each queued message (oldest first) as a muted bubble with a dashed outline, and "Claude reads these at its next step".
 - **Waiting on you**, under the turn:
   - **Question** (`kind: "question"`): a card per question with its text and its options as rows (radio for single-select, checkbox for multi-select), plus **Other…**, which opens text input (dictation, Scribble or keyboard) and selects Other with that text. **Send** (clay capsule) is enabled once every question has an answer; it sends `answer`. Single-select: the option label (or the Other text). Multi-select: ticked labels in option order, Other text last, joined with ", ".
@@ -250,7 +266,9 @@ Tapping a session opens straight into one turn: the one Claude is streaming, or 
 - **Continue** (secondary capsule, under the turn): when the session isn't working or waiting and its recap's `nextBy` is `"claude"`.
 - **Bottom toolbar** (the watch's bottom bar, always in view), round buttons:
   - **Stop / Send now** (leading), only while Claude works: `stop.fill` in the danger colour, labelled Stop, sending `stop` when nothing is queued; `paperplane.fill` in clay, labelled Send now, sending `sendNow` when something is queued. Either way Claude's current work is interrupted; with a queue, Claude reads the queued messages next.
-  - **Compose** (`mic.fill`, clay, labelled "Compose"): see Compose below. Hidden while a question is pending (answer it with the card).
+  - **Compose** (`keyboard`, secondary, labelled "Compose"): see Compose below.
+  - **Talk** (`mic.fill`, clay, labelled "Talk"), trailing: see Talk below.
+  - Compose and Talk are hidden while a question is pending (answer it with the card).
 - **In flight:** a button shows a spinner while its action runs, and the action buttons are disabled meanwhile. Success plays the watch's success haptic and refreshes; failure plays the failure haptic and shows "Couldn't send. Try again." under the turn, keeping any selections.
 - **Scrolling:** the screen opens at the top, on the prompt. While Claude writes, the newest line stays in view just above the toolbar (following). On watchOS 11 and later, scrolling it yourself (a drag or the Digital Crown) stops following, and coming to rest at the bottom follows again; a new turn starts at its prompt and follows again. On watchOS 10 it always follows while Claude writes.
 - **Push, then poll:** while the screen is open the watch asks the iPhone for the live turn (`live` request) when it opens and every 3 seconds, and applies each pushed `liveFrame` as it arrives. A frame applies only when its `turn` matches and it continues from the blocks the watch has (no gap in `index`); otherwise the watch re-requests the live turn. If no frame has arrived for 1.5 seconds while the turn is active, the watch requests the live turn every second until frames resume. When a turn ends, the watch refreshes so the state catches up and loads the finished turn whole from history.
@@ -274,6 +292,33 @@ Titled with the run's summary ("Read 3 files · ran 2 commands"). A spinner whil
 - **Done** with non-blank text sends it right away as `reply` (while Claude is working, the server queues it as usual). The button shows a spinner while sending; success plays the success haptic; failure plays the failure haptic, shows "Couldn't send. Try again." and keeps the text: the next tap of Compose offers it as a suggestion at the top of the input, so one tap sends it again. A successful send clears it.
 - **Cancel**, or Done with nothing entered, sends nothing.
 - If the text input can't be opened, the failure haptic plays.
+
+### Talk
+
+```
+┌──────────────────────┐
+│ (✕)        ● 0:42    │  ← Cancel; red recording dot and time
+│ I want the session   │  ← your words, transcribed as you speak
+│ screen to show what  │
+│ commands were run…   │
+│                      │
+│ (      Send       )  │  ← clay capsule
+└──────────────────────┘
+```
+
+- **Tapping Talk** opens the Talk screen over the session screen and starts recording at once (the start haptic). The first time, watchOS asks for microphone access; refused → "Allow the microphone for MClaude in Settings." with a Close button.
+- **While recording:** a red dot and the elapsed time (`0:42`), and the transcript so far in the primary colour, newest line kept in view. Before any words: "Listening…" (muted). The audio goes to the Mac in half-second chunks through the iPhone (Relay → Talk), up to 4 chunks per message and up to 4 messages at a time, so a slow link to the iPhone still carries more than real time; each reply carries the transcript so far, and the screen shows the reply with the highest `through` it has had.
+  - Chunks with no reply within 10 seconds, or that weren't delivered, are sent again after a second, up to 3 times.
+  - While the iPhone can't be reached, recording goes on and a muted "iPhone not reachable · still recording" line shows; the chunks go when it's back.
+  - `unsupported` → recording stops and "This Mac can't transcribe. Use Compose." shows with a Close button.
+  - Recording stops by itself at 10 minutes (the stop haptic); Send still works.
+  - Lowering your wrist doesn't stop recording (the app keeps the microphone in the background). If watchOS interrupts the microphone (a call, Siri), recording stops and what was recorded is kept; Send still works.
+- **Send** (clay capsule): stops recording, sends every chunk the Mac hasn't confirmed yet (no try limit now) and waits while they keep arriving, until all are confirmed or none has been for 5 seconds; then `talkSend`. The button shows a spinner meanwhile. `missing` → those chunks again the same way and another `talkSend`, at most twice.
+  - `sent` or `queued` → the success haptic, the screen closes and the session screen shows your prompt as with Compose (a sent prompt clears the screen to it; a queued one shows in the queue).
+  - `empty` → the screen closes with nothing sent.
+  - Failure (no reply within 20 seconds, `error`, or still missing) → the failure haptic and "Couldn't send. Try again." with Send still there; the recording is kept. The transcript so far becomes Compose's retry suggestion.
+- **Cancel** (✕, top left): stops recording, sends `talkCancel` and closes. Nothing is sent to the session.
+- Stop/Send now, Compose and Talk are on the session screen behind it; the Talk screen has only Cancel and Send.
 
 ### Notifications
 

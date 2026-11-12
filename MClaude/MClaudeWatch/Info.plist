@@ -22,8 +22,14 @@
 	<string>157</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>MClaude records what you say with Talk and sends it to your Mac to transcribe.</string>
 	<key>WKApplication</key>
 	<true/>
+	<key>WKBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<key>WKCompanionAppBundleIdentifier</key>
 	<string>com.rsong.mclaude.app</string>
 </dict>
