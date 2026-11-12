@@ -78,6 +78,8 @@ struct ConversationView: View {
     /// The Finding card briefly ringed after a jump. Reference type so the ring's fade re-renders
     /// only the card, not this view.
     @State private var findingHighlight = FindingHighlight()
+    /// Subagent report cards the user expanded (by card id), kept while the session is on screen.
+    @State private var reportsExpanded: Set<String> = []
 
     /// Merge events and pending messages into a single timeline.
     /// Pending messages appear at the bottom. The view model removes each one as soon as its
@@ -97,6 +99,9 @@ struct ConversationView: View {
         let hiddenTurnRows = TurnDurationFilter.hiddenDurationEvents(in: events.filter { $0.subagentInfo == nil })
         // A peer send's result shows as the To card's status, not as its own row
         let peerSends = Self.peerSendToolIds(events)
+        // A finished agent that handed back a report shows one Subagent report card; its own
+        // Background task card is dropped (docs/design-claude-uplift.md → Subagent report cards)
+        let handBacks = AgentMessageParser.handBackIds(in: events)
 
         // Events in server-time order, with subagent events grouped under Agent blocks
         for event in events {
@@ -104,6 +109,15 @@ struct ConversationView: View {
             if event.subagentInfo != nil { continue }
             if hiddenTurnRows.contains(event.uuid) { continue }
             if Self.isPeerDeliveryOnly(event, sends: peerSends) { continue }
+            var event = event
+            if event.type == .user, let text = event.text, !LongText.isHuge(text), !AgentMessageParser.contains(text),
+               let rest = TaskNotificationParser.removing(ids: handBacks, from: text) {
+                let parsed = TaskNotificationParser.parse(rest)
+                if parsed.notices.isEmpty && parsed.remainder.isEmpty { continue }
+                event = SessionEvent(uuid: event.uuid, timestamp: event.timestamp, type: .user, text: rest,
+                                     thinking: nil, toolUse: nil, toolResults: nil, model: event.model,
+                                     durationMs: event.durationMs)
+            }
 
             // If this is an Agent tool_use with subagent events, bundle them
             if event.type == .toolUse, event.toolUse?.name == "Agent",
@@ -678,6 +692,11 @@ struct ConversationView: View {
                 peerCards(event)
             } else if let text = event.text, text.hasPrefix("[Request interrupted") {
                 interruptedNotice
+            } else if let text = event.text, !LongText.isHuge(text), let parsed = AgentMessageParser.parse(text) {
+                // Subagent hand-backs / in-session agent messages (docs/design-claude-uplift.md →
+                // Subagent report cards). Checked before findings and notifications: a report may
+                // quote their tags.
+                agentMessageCards(event, parsed.messages, remainder: parsed.remainder)
             } else if let text = event.text, !LongText.isHuge(text), let parsed = FindingParser.cards(in: text) {
                 // Ops findings (docs/plan-observability.md → Delivery: the Finding card)
                 VStack(alignment: .leading, spacing: 4) {
@@ -838,10 +857,76 @@ struct ConversationView: View {
     // MARK: - Assistant text
 
     private func assistantTextBlock(_ event: SessionEvent) -> some View {
-        let long = LongText.cut(event.text ?? "", LongText.transcriptLimit)
+        markdownBody(event.text ?? "", onTap: { openDetail(event) })
+            .padding(.vertical, 6)
+        // Taps are handled per text block (SelectableText), so a tap that only dismisses a
+        // selection doesn't also open the detail sheet.
+    }
+
+    // MARK: - Subagent reports
+
+    /// One card per agent message, then any other text as a normal user bubble.
+    private func agentMessageCards(_ event: SessionEvent, _ messages: [AgentMessage], remainder: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(messages) { message in
+                let key = "\(event.uuid)|\(message.id)"
+                let notice = message.isHandBack ? agentNotice(for: message.from) : nil
+                AgentReportCard(message: message, notice: notice,
+                                subtitle: notice.map { AgentMessageParser.description(fromSummary: $0.summary) }
+                                    ?? (message.isHandBack ? agentDescription(for: message.from) : nil),
+                                expanded: reportsExpanded.contains(key),
+                                onToggle: {
+                                    if reportsExpanded.remove(key) == nil { reportsExpanded.insert(key) }
+                                }) {
+                    markdownBody(message.text, onTap: {})
+                        .padding(.top, 2)
+                }
+            }
+            if !remainder.isEmpty {
+                userBubble(SessionEvent(uuid: event.uuid, timestamp: event.timestamp, type: .user,
+                                        text: remainder, thinking: nil, toolUse: nil,
+                                        toolResults: nil, model: nil, durationMs: nil))
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    /// The latest task notification for this agent (its task id is the agent id).
+    private func agentNotice(for agentId: String) -> TaskNotice? {
+        guard !agentId.isEmpty else { return nil }
+        for e in events.reversed() where e.type == .user && e.subagentInfo == nil {
+            guard let text = e.text, !LongText.isHuge(text), text.contains(agentId),
+                  TaskNotificationParser.containsNotice(text), !AgentMessageParser.contains(text) else { continue }
+            if let notice = TaskNotificationParser.parse(text).notices.last(where: { $0.id == agentId }) { return notice }
+        }
+        return nil
+    }
+
+    /// The description of the Agent call whose result names this agent id ("agentId: <id>").
+    /// History usually has no task notification for a hand-back, so this is the fallback.
+    private func agentDescription(for agentId: String) -> String? {
+        guard !agentId.isEmpty else { return nil }
+        let needle = "agentId: \(agentId)"
+        var toolId: String?
+        for e in events where e.subagentInfo == nil {
+            if let r = e.toolResults?.first(where: { $0.content.contains(needle) }) { toolId = r.toolUseId; break }
+        }
+        guard let toolId,
+              let call = events.first(where: { $0.toolUse?.id == toolId })?.toolUse,
+              let data = call.fullInput?.data(using: .utf8),
+              let input = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let description = input["description"] as? String, !description.isEmpty else { return nil }
+        return description
+    }
+
+    // MARK: - Markdown
+
+    /// Markdown rendered like assistant text: prose, headers, tables and code blocks, with the
+    /// transcript's long-text cut.
+    private func markdownBody(_ text: String, onTap open: @escaping () -> Void) -> some View {
+        let long = LongText.cut(text, LongText.transcriptLimit)
         let raw = long.text
         let segments = splitMarkdownSegments(raw)
-        let open = { openDetail(event) }
         return VStack(alignment: .leading, spacing: 10) {
             ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
                 switch segment {
@@ -864,9 +949,6 @@ struct ConversationView: View {
         }
         .tint(Theme.link)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 6)
-        // Taps are handled per text block (SelectableText), so a tap that only dismisses a
-        // selection doesn't also open the detail sheet.
     }
 
     /// Inline-only markdown with `code` spans rendered as mono on the sunken surface.
