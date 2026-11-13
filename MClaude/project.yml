@@ -20,7 +20,7 @@ targets:
       path: MClaude/Info.plist
       properties:
         CFBundleShortVersionString: "2.26.0"
-        CFBundleVersion: "164"
+        CFBundleVersion: "165"
         UILaunchScreen: {}
         ITSAppUsesNonExemptEncryption: false
         UISupportedInterfaceOrientations:
@@ -73,7 +73,7 @@ targets:
       properties:
         CFBundleDisplayName: MClaude
         CFBundleShortVersionString: "2.26.0"
-        CFBundleVersion: "164"
+        CFBundleVersion: "165"
         WKApplication: true
         WKCompanionAppBundleIdentifier: com.rsong.mclaude.app
         ITSAppUsesNonExemptEncryption: false
