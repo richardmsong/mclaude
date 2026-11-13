@@ -155,13 +155,18 @@ struct ToolRunView: View {
                     .foregroundStyle(WatchTheme.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text(t.output ?? "Running…")
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(t.isError ? WatchTheme.danger : WatchTheme.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(6)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(WatchTheme.raised, in: RoundedRectangle(cornerRadius: 8))
+            let images = t.images ?? []
+            let onlyImages = !images.isEmpty && (t.output ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if !onlyImages {
+                Text(t.output ?? "Running…")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(t.isError ? WatchTheme.danger : WatchTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(WatchTheme.raised, in: RoundedRectangle(cornerRadius: 8))
+            }
+            ForEach(images.indices, id: \.self) { ImageTile(path: images[$0], style: .wide) }
         }
     }
 }

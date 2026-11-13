@@ -88,17 +88,23 @@ struct PromptBubble: View {
     let prompt: LiveTurn.Prompt
 
     var body: some View {
+        let images = prompt.images ?? []
         VStack(alignment: .trailing, spacing: 2) {
             if let from = prompt.from {
                 Text("From \(from)").font(.caption2).foregroundStyle(WatchTheme.textMuted)
             }
-            Text(prompt.text.isEmpty ? AttributedString("Attachment") : WatchMarkdown.inline(prompt.text))
-                .font(.footnote)
-                .foregroundStyle(prompt.text.isEmpty ? WatchTheme.textMuted : WatchTheme.textPrimary)
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(8)
-                .background(WatchTheme.raised, in: RoundedRectangle(cornerRadius: 12))
+            if !images.isEmpty {
+                PromptImages(paths: images).padding(.bottom, 2)
+            }
+            if !prompt.text.isEmpty || images.isEmpty {
+                Text(prompt.text.isEmpty ? AttributedString("Attachment") : WatchMarkdown.inline(prompt.text))
+                    .font(.footnote)
+                    .foregroundStyle(prompt.text.isEmpty ? WatchTheme.textMuted : WatchTheme.textPrimary)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(8)
+                    .background(WatchTheme.raised, in: RoundedRectangle(cornerRadius: 12))
+            }
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
         .padding(.leading, 16)

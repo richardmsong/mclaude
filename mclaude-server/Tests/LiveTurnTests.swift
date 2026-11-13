@@ -265,7 +265,13 @@ final class LiveTurnTests: XCTestCase {
 
     func testPromptOfEvents() {
         XCTAssertEqual(LiveTurn.prompt(of: userEvent("look at /tmp/mclaude-screenshots/a.png this\nplease")),
-                       LiveTurn.Prompt(text: "look at this please"))
+                       LiveTurn.Prompt(text: "look at this please", images: ["/tmp/mclaude-screenshots/a.png"]))
+        let video = "/tmp/mclaude-screenshots/video-9.mov [video: 4.0s, 8 frames in /tmp/mclaude-screenshots/video-9-frames/]"
+        XCTAssertEqual(LiveTurn.prompt(of: userEvent("/tmp/mclaude-screenshots/screenshot-1.jpg \(video) what is it")),
+                       LiveTurn.Prompt(text: "what is it", images: ["/tmp/mclaude-screenshots/screenshot-1.jpg",
+                                                                    "/tmp/mclaude-screenshots/video-9-poster.jpg"]))
+        let encoded = String(data: try! JSONEncoder().encode(LiveTurn.Prompt(text: "hi")), encoding: .utf8)!
+        XCTAssertFalse(encoded.contains("images"))            // absent when there are none
         XCTAssertNil(LiveTurn.prompt(of: userEvent("x", type: .toolResult)))
         XCTAssertNil(LiveTurn.prompt(of: userEvent("x", subagent: true)))
         XCTAssertNil(LiveTurn.prompt(of: userEvent(SessionManager.crashResumeText)))

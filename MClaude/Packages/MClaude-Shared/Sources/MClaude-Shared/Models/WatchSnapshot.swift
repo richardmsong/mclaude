@@ -28,6 +28,8 @@ public struct WatchSnapshot: Codable, Sendable, Equatable {
     public static let requestPrompts = "prompts"
     public static let requestTurn = "turn"
     public static let requestTools = "tools"
+    /// An image scaled for the watch (docs/plan-watch-app.md → Relay → Image)
+    public static let requestImage = "image"
     /// New session (docs/plan-watch-app.md → Relay → Projects, Create).
     public static let requestProjects = "projects"
     public static let requestCreate = "create"

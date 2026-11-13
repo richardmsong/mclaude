@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import UIKit
 import UserNotifications
 import WatchConnectivity
 import os
@@ -227,6 +228,26 @@ final class WatchStore: NSObject {
                                         timeout: 20),
               let data = reply["tools"] as? Data else { return nil }
         return LiveTurn.decodeTools(data)
+    }
+
+    // MARK: - Images (docs/plan-watch-app.md → Images)
+
+    /// The last 30 images loaded, by server path (not observed: views hold what they show).
+    @ObservationIgnored private var imageCache: [String: UIImage] = [:]
+    @ObservationIgnored private var imageOrder: [String] = []
+
+    func cachedImage(_ path: String) -> UIImage? { imageCache[path] }
+
+    /// The image scaled for the watch by the iPhone; nil when the request failed.
+    func image(_ path: String) async -> UIImage? {
+        if let cached = imageCache[path] { return cached }
+        guard let reply = await request([WatchSnapshot.requestKey: WatchSnapshot.requestImage, "path": path], timeout: 20),
+              let data = reply["image"] as? Data, let image = UIImage(data: data) else { return nil }
+        imageCache[path] = image
+        imageOrder.removeAll { $0 == path }
+        imageOrder.append(path)
+        while imageOrder.count > 30 { imageCache[imageOrder.removeFirst()] = nil }
+        return image
     }
 
     // MARK: - Live view

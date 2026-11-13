@@ -43,15 +43,18 @@ struct LiveTurn: Sendable {
     struct Prompt: Codable, Sendable, Equatable {
         let text: String
         var from: String?
+        /// Attached photos and video posters, in the message's order (omitted when none)
+        var images: [String] = []
         /// The sender of a peer message, so `from` can be named per viewer. Not on the wire.
         var peer: PeerRef? = nil
 
-        enum CodingKeys: String, CodingKey { case text, from }
+        enum CodingKeys: String, CodingKey { case text, from, images }
 
         /// `text` is cut to 1,000 characters (its first 999 and "…").
-        init(text: String, from: String? = nil, peer: PeerRef? = nil) {
+        init(text: String, from: String? = nil, images: [String] = [], peer: PeerRef? = nil) {
             self.text = text.count > LiveTurn.maxPrompt ? String(text.prefix(LiveTurn.maxPrompt - 1)) + "…" : text
             self.from = from
+            self.images = images
             self.peer = peer
         }
 
@@ -59,6 +62,20 @@ struct LiveTurn: Sendable {
             var c = encoder.container(keyedBy: CodingKeys.self)
             try c.encode(text, forKey: .text)
             try c.encode(from, forKey: .from)               // null for the user's own message
+            if !images.isEmpty { try c.encode(images, forKey: .images) }
+        }
+
+        /// Photo paths and video posters (`video-1.mov` → `video-1-poster.jpg`) attached to a message.
+        static func attachedImages(of message: String) -> [String] {
+            message.replacingOccurrences(of: #"\[video:[^\]]*\]"#, with: " ", options: .regularExpression)
+                .split(whereSeparator: { $0 == " " || $0 == "\n" }).compactMap { word -> String? in
+                let path = String(word)
+                guard path.hasPrefix("/tmp/mclaude-screenshots/") else { return nil }
+                let ext = (path as NSString).pathExtension.lowercased()
+                if ["png", "jpg", "jpeg", "gif", "webp"].contains(ext) { return path }
+                if ["mov", "mp4"].contains(ext) { return (path as NSString).deletingPathExtension + "-poster.jpg" }
+                return nil
+            }
         }
 
         /// `from` as `viewer` may see it: the peer's session name when it can see that session.
@@ -86,9 +103,9 @@ struct LiveTurn: Sendable {
             return Prompt(text: body, from: sender, peer: first.peer)
         }
         if e.peerMessages != nil, let other = e.peerOtherText {
-            return Prompt(text: SessionTitler.typedText(of: other))
+            return Prompt(text: SessionTitler.typedText(of: other), images: Prompt.attachedImages(of: other))
         }
-        return Prompt(text: SessionTitler.typedText(of: text))
+        return Prompt(text: SessionTitler.typedText(of: text), images: Prompt.attachedImages(of: text))
     }
 
     private(set) var turn = 0

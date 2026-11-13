@@ -6,6 +6,7 @@ enum WatchRoute: Hashable {
     case history(String)
     case historyTurn(String, String)
     case toolRun(String, [String], String)
+    case image(String)
     case newSession
 }
 
@@ -38,6 +39,7 @@ struct SessionListView: View {
                     case .history(let id): HistoryView(sessionId: id)
                     case .historyTurn(let id, let turn): HistoryTurnView(sessionId: id, turnId: turn)
                     case .toolRun(let id, let ids, let title): ToolRunView(sessionId: id, ids: ids, title: title)
+                    case .image(let path): ImageViewerView(path: path)
                     case .newSession: NewSessionView { id in path = [.session(id)] }
                     }
                 }
