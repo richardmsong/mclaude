@@ -11,6 +11,13 @@ public enum APIError: Error, Sendable {
         if case .http(404) = self { return true }
         return false
     }
+
+    /// 409: e.g. the request a notification was about is no longer pending
+    /// (docs/spec-notifications.md → Stale requests).
+    public var isConflict: Bool {
+        if case .http(409) = self { return true }
+        return false
+    }
 }
 
 /// A non-2xx answer with the server's `{"error": "..."}` text, when it sent one (MCP endpoints).
@@ -260,27 +267,41 @@ public struct APIClient: Sendable {
     }
 
     /// Answer the pending AskUserQuestion: question text -> answer (option label(s) joined with
-    /// ", ", or free "Other" text). Throws on a non-2xx response (409: nothing pending).
-    public func answerQuestion(id: String, answers: [String: String]) async throws {
+    /// ", ", or free "Other" text). Throws on a non-2xx response (409: nothing pending, or not
+    /// `requestId` any more; docs/spec-notifications.md → Stale requests).
+    public func answerQuestion(id: String, answers: [String: String], requestId: String? = nil) async throws {
         let url = config.baseURL.appendingPathComponent("sessions/\(id)/answer")
         var request = authedRequest(url: url, method: "POST")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        struct Body: Encodable { let answers: [String: String] }
-        request.httpBody = try JSONEncoder().encode(Body(answers: answers))
+        struct Body: Encodable { let answers: [String: String]; let requestId: String? }
+        request.httpBody = try JSONEncoder().encode(Body(answers: answers, requestId: requestId))
         let (_, response) = try await observedData(for: request)
         try Self.requireSuccess(response)
     }
 
-    public func approve(id: String) async throws {
-        let url = config.baseURL.appendingPathComponent("sessions/\(id)/approve")
-        let request = authedRequest(url: url, method: "POST")
-        let (_, _) = try await observedData(for: request)
+    /// With `requestId`, only that pending request is approved and a non-2xx throws (409: no longer
+    /// pending). Without it the answer is ignored, as before.
+    public func approve(id: String, requestId: String? = nil) async throws {
+        try await pendingAction(id: id, path: "approve", requestId: requestId)
     }
 
-    public func cancel(id: String) async throws {
-        let url = config.baseURL.appendingPathComponent("sessions/\(id)/cancel")
-        let request = authedRequest(url: url, method: "POST")
-        let (_, _) = try await observedData(for: request)
+    /// With `requestId`, only that pending request is denied (a running turn is never interrupted)
+    /// and a non-2xx throws (409: no longer pending). Without it the answer is ignored, as before.
+    public func cancel(id: String, requestId: String? = nil) async throws {
+        try await pendingAction(id: id, path: "cancel", requestId: requestId)
+    }
+
+    private func pendingAction(id: String, path: String, requestId: String?) async throws {
+        let url = config.baseURL.appendingPathComponent("sessions/\(id)/\(path)")
+        var request = authedRequest(url: url, method: "POST")
+        guard let requestId else {
+            let (_, _) = try await observedData(for: request)
+            return
+        }
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(["requestId": requestId])
+        let (_, response) = try await observedData(for: request)
+        try Self.requireSuccess(response)
     }
 
     public func uploadScreenshot(imageData: Data, laptop: String? = nil) async throws -> String {

@@ -200,7 +200,8 @@ final class AppState {
                 if !sessions.isEmpty || self.sessions.isEmpty {
                     self.sessions = Self.sortedSessions(sessions)
                 }
-                // The session on screen (app in front) turning unread is read as it arrives.
+                AppDelegate.clearRead(sessions: sessions)   // docs/spec-notifications.md → Clearing notifications
+                // The session on screen (app in front) turning unread or notified is read as it arrives.
                 if let visible = self.visibleSessionId, UIApplication.shared.applicationState == .active {
                     self.markReadIfUnread(visible)
                 }
@@ -586,6 +587,7 @@ final class AppState {
         let fetchTask = Task {
             do {
                 let freshSessions = try await client.fetchSessions()
+                AppDelegate.clearRead(sessions: freshSessions)   // docs/spec-notifications.md → Clearing notifications
                 await MainActor.run {
                     if !freshSessions.isEmpty {
                         self.sessions = Self.sortedSessions(freshSessions)
@@ -600,10 +602,10 @@ final class AppState {
         task.expirationHandler = { fetchTask.cancel() }
     }
 
-    /// Oldest first (creation order), id as a stable tie-breaker.
-    /// Tell the server `id` was seen, when it says the session is unread.
+    /// Tell the server `id` was seen, when it says the session is unread or notified, so its
+    /// notification goes away too (docs/spec-notifications.md → Clearing notifications).
     func markReadIfUnread(_ id: String) {
-        guard sessions.first(where: { $0.id == id })?.isUnread == true else { return }
+        guard let session = sessions.first(where: { $0.id == id }), session.isUnread || session.isNotified else { return }
         markRead(id)
     }
 
@@ -618,6 +620,7 @@ final class AppState {
         }
     }
 
+    /// Oldest first (creation order), id as a stable tie-breaker.
     static func sortedSessions(_ sessions: [ClaudeSession]) -> [ClaudeSession] {
         sessions.sorted { ($0.startedAt, $0.id) < ($1.startedAt, $1.id) }
     }

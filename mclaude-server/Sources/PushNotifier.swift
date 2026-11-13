@@ -1,8 +1,8 @@
 import Foundation
 import CryptoKit
 
-/// Apple Push Notification service client (token-based auth). Sends "your long turn finished"
-/// notifications to the iPhones the app registered.
+/// Apple Push Notification service client (token-based auth). Sends the pushes in
+/// docs/spec-notifications.md to the iPhones the app registered, and the silent "clear" push.
 ///
 /// Config: ~/.mclaude/apns/config.json
 ///   {"keyId": "L9T69BWT57", "teamId": "Y63FV5M5D9", "topic": "com.rsong.mclaude.app",
@@ -77,17 +77,39 @@ actor PushNotifier {
     }
 
     /// Notify every registered device (optionally only the session owner's).
-    func notify(title: String, body: String, sessionId: String, userId: String?) async {
+    /// `extra`: payload fields beside `sessionId` and `kind` (`requestId`, `question`).
+    func notify(title: String, body: String, sessionId: String, userId: String?,
+                kind: PushContent.Kind, category: String? = nil, extra: [String: String] = [:]) async {
         guard isConfigured else { return }
-        let targets = devices.filter { userId == nil || $0.userId == nil || $0.userId == userId || userId == "owner" }
-        for device in targets {
-            await send(to: device, title: title, body: body, sessionId: sessionId)   // prunes dead tokens
+        var aps: [String: Any] = ["alert": ["title": title, "body": body], "sound": "default", "thread-id": sessionId]
+        if let category { aps["category"] = category }
+        var payload: [String: Any] = ["aps": aps, "sessionId": sessionId, "kind": kind.rawValue]
+        for (key, value) in extra { payload[key] = value }
+        for device in targets(userId) {
+            await send(to: device, payload: payload, pushType: "alert", priority: "10",
+                       collapseId: "mclaude-\(sessionId)", label: title)   // prunes dead tokens
         }
+    }
+
+    /// The silent push that removes these sessions' delivered notifications
+    /// (docs/spec-notifications.md → Clearing notifications). Best effort: iOS may delay or drop it.
+    func clear(sessionIds: [String]) async {
+        guard isConfigured, !sessionIds.isEmpty else { return }
+        let payload: [String: Any] = ["aps": ["content-available": 1], "clear": sessionIds]
+        for device in targets(nil) {
+            await send(to: device, payload: payload, pushType: "background", priority: "5", collapseId: nil,
+                       label: "clear \(sessionIds.joined(separator: ","))")
+        }
+    }
+
+    private func targets(_ userId: String?) -> [Device] {
+        devices.filter { userId == nil || $0.userId == nil || $0.userId == userId || userId == "owner" }
     }
 
     /// Returns the HTTP status (0 on transport error).
     @discardableResult
-    func send(to device: Device, title: String, body: String, sessionId: String) async -> Int {
+    private func send(to device: Device, payload: [String: Any], pushType: String, priority: String,
+                      collapseId: String?, label: String) async -> Int {
         guard let config, let jwt = authToken() else { return 0 }
         let host = device.environment == "sandbox" ? "api.sandbox.push.apple.com" : "api.push.apple.com"
         guard let url = URL(string: "https://\(host)/3/device/\(device.token)") else { return 0 }
@@ -95,13 +117,9 @@ actor PushNotifier {
         request.httpMethod = "POST"
         request.setValue("bearer \(jwt)", forHTTPHeaderField: "authorization")
         request.setValue(config.topic, forHTTPHeaderField: "apns-topic")
-        request.setValue("alert", forHTTPHeaderField: "apns-push-type")
-        request.setValue("10", forHTTPHeaderField: "apns-priority")
-        request.setValue("mclaude-\(sessionId)", forHTTPHeaderField: "apns-collapse-id")
-        let payload: [String: Any] = [
-            "aps": ["alert": ["title": title, "body": body], "sound": "default", "thread-id": sessionId],
-            "sessionId": sessionId,
-        ]
+        request.setValue(pushType, forHTTPHeaderField: "apns-push-type")
+        request.setValue(priority, forHTTPHeaderField: "apns-priority")
+        if let collapseId { request.setValue(collapseId, forHTTPHeaderField: "apns-collapse-id") }
         request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
@@ -114,7 +132,7 @@ actor PushNotifier {
                     save()
                 }
             } else {
-                print("[push] sent to …\(device.token.suffix(8)): \(title)")
+                print("[push] sent to …\(device.token.suffix(8)): \(label)")
             }
             return status
         } catch {
@@ -139,14 +157,5 @@ actor PushNotifier {
         let token = "\(signingInput).\(b64(signature.rawRepresentation))"
         cachedJWT = (token, now)
         return token
-    }
-
-    /// Plain-ish text for a notification body: drop markdown markers, collapse whitespace.
-    static func summarize(_ text: String, limit: Int = 220) -> String {
-        var s = text
-        for marker in ["**", "__", "`", "#", "> "] { s = s.replacingOccurrences(of: marker, with: "") }
-        s = s.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-        if s.count > limit { s = String(s.prefix(limit - 1)).trimmingCharacters(in: .whitespaces) + "…" }
-        return s
     }
 }

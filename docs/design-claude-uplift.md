@@ -530,7 +530,7 @@ Added 2026-11-08 (Richard). Sessions used to run with every permission check ski
   - Tapping it opens the event detail sheet, like a tool result, which shows the full denial text.
   - A tool-result event that carries other, ordinary results too shows the Blocked card(s) and then those results as a normal tool-result block.
   - Live and in history alike, since the text is the same in the transcript file. PDF and Full Page exports show it the same way.
-- **Blocked push (server):** the first block in a turn sends a push to the registered devices. Title: the session name. Body: `Blocked: <tool> · <rule>` (`Blocked: <tool>` with no rule name). The payload carries `sessionId`, like the other pushes. At most one per turn, so a Claude that retries several ways doesn't send a burst. Existing rules apply: the iPhone banner is suppressed while that session is on screen, and the push mirrors to the watch.
+- **Blocked push (server):** the first block in a turn sends a "Blocked" push (docs/spec-notifications.md → Pushes).
 
 ## Session titles and the Info screen
 

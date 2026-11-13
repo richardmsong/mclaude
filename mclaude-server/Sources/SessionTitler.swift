@@ -93,43 +93,9 @@ enum SessionTitler {
 
     /// Run the title model. Returns nil on error/timeout.
     static func infer(from message: String, claudePath: String, oauthToken: String?) async -> String? {
-        let prompt = titlePrompt(for: message)
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                continuation.resume(returning: run(prompt: prompt, claudePath: claudePath, oauthToken: oauthToken))
-            }
-        }
-    }
-
-    private static func run(prompt: String, claudePath: String, oauthToken: String?) -> String? {
-        let scratch = NSTemporaryDirectory() + "mclaude-titles"
-        try? FileManager.default.createDirectory(atPath: scratch, withIntermediateDirectories: true)
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: claudePath)
-        process.arguments = ["-p", prompt, "--model", "haiku", "--output-format", "text", "--no-session-persistence"]
-        process.currentDirectoryURL = URL(fileURLWithPath: scratch)
-        var env = ProcessInfo.processInfo.environment
-        if let oauthToken { env["CLAUDE_CODE_OAUTH_TOKEN"] = oauthToken }
-        let extra = ["/opt/homebrew/bin", "/usr/local/bin", "\(NSHomeDirectory())/.local/bin", "/usr/bin", "/bin"]
-        env["PATH"] = (extra + (env["PATH"]?.split(separator: ":").map(String.init) ?? [])).joined(separator: ":")
-        process.environment = env
-        let out = Pipe()
-        process.standardOutput = out
-        process.standardError = FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
-
-        do { try process.run() } catch { return nil }
-        let deadline = DispatchTime.now() + timeout
-        let done = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in done.signal() }
-        if done.wait(timeout: deadline) == .timedOut {
-            process.terminate()
-            print("[titles] title inference timed out")
-            return nil
-        }
-        guard process.terminationStatus == 0 else { return nil }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        return sanitize(String(decoding: data, as: UTF8.self))
+        guard let raw = await HaikuOneShot.run(prompt: titlePrompt(for: message), claudePath: claudePath,
+                                               oauthToken: oauthToken, scratch: "mclaude-titles",
+                                               timeout: timeout, label: "titles") else { return nil }
+        return sanitize(raw)
     }
 }

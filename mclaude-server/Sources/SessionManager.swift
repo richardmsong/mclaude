@@ -23,6 +23,8 @@ struct ManagedSessionRecord: Codable, Sendable {
     var lastInputAt: Date?
     /// A non-peer turn ended and the user hasn't read the session since
     var unreadPending: Bool?
+    /// A push went out for this session and it hasn't been read since (docs/spec-notifications.md → Clearing notifications)
+    var notified: Bool?
     /// Background tasks still running in the current process; any left at a launch were interrupted
     var backgroundTasks: [BackgroundTask]?
 }
@@ -406,6 +408,7 @@ actor SessionManager {
     private func noteInput(_ live: LiveSession) {
         live.record.lastInputAt = Date()
         live.record.unreadPending = nil
+        clearNotified(live)
         persist()
         publishSessions()
     }
@@ -413,11 +416,39 @@ actor SessionManager {
     /// POST /sessions/:id/read. False for an unknown session.
     func markRead(id: String) -> Bool {
         guard let live = sessions[id] else { return false }
-        guard live.record.unreadPending == true else { return true }
+        guard live.record.unreadPending == true || live.record.notified == true else { return true }
         live.record.unreadPending = nil
+        clearNotified(live)
         persist()
         publishSessions()
         return true
+    }
+
+    // MARK: - Notified (docs/spec-notifications.md → Clearing notifications)
+
+    /// A push for this session is about to go out.
+    private func setNotified(_ live: LiveSession) {
+        guard live.record.notified != true else { return }
+        live.record.notified = true
+        persist()
+        publishSessions()
+    }
+
+    /// The session's notification was read: send the silent "clear" push. Callers persist and publish.
+    private func clearNotified(_ live: LiveSession) {
+        guard live.record.notified == true else { return }
+        live.record.notified = nil
+        guard let push else { return }
+        let id = live.record.id
+        Task { await push.clear(sessionIds: [id]) }
+    }
+
+    /// The pending request ended, however it ended: its notification is stale.
+    private func pendingEnded(_ live: LiveSession) {
+        guard live.record.notified == true else { return }
+        clearNotified(live)
+        persist()
+        publishSessions()
     }
 
     /// Apply a stdout `system` task line; persist and publish when the running set changed.
@@ -552,20 +583,48 @@ actor SessionManager {
 
     func getSession(id: String) -> ClaudeSession? { sessions[id].map(snapshot) }
 
-    /// A turn that ran past the threshold (default 5 min) ended: push its last reply to the phone.
+    /// A turn that ran past the threshold (default 5 min) ended: push a summary of its last reply.
     /// Interrupted turns are skipped (the user is clearly already looking).
     private func notifyIfLongTurn(_ live: LiveSession, result: [String: Any]) {
         guard let push, let ms = result["duration_ms"] as? Int,
               result["subtype"] as? String != "error_during_execution" else { return }
-        let title = live.record.windowName
         let reply = live.lastAssistantText
-        let sessionId = live.record.id
+        let id = live.record.id, path = claudePath, token = live.record.oauthToken
         let minutes = ms / 60_000
         Task {
             guard ms >= (await push.minTurnSeconds) * 1000 else { return }
-            let body = reply.isEmpty ? "Finished after \(minutes) min" : PushNotifier.summarize(reply)
-            await push.notify(title: title, body: body, sessionId: sessionId, userId: nil)
+            let body = reply.isEmpty ? "Finished after \(minutes) min"
+                : await PushSummarizer.body(for: reply, kind: .finished, claudePath: path, oauthToken: token)
+            await self.deliver(id: id, kind: .finished, body: body, category: PushContent.Category.reply)
         }
+    }
+
+    /// Send a push for a session (docs/spec-notifications.md → Pushes), unless it went stale while
+    /// its body was written: a needs-you push whose request isn't pending any more, or a
+    /// `finished` push for a session that was read.
+    private func deliver(id: String, kind: PushContent.Kind, body: String, category: String?,
+                         requestId: String? = nil, question: String? = nil) {
+        guard let push, let live = sessions[id] else { return }
+        if let requestId, live.pending?.requestId != requestId { return }
+        if kind == .finished, live.record.unreadPending != true { return }
+        setNotified(live)
+        print("[sessions] \(id): push \(kind.rawValue)\(requestId.map { " for request \($0)" } ?? "")")
+        var extra: [String: String] = [:]
+        if let requestId { extra["requestId"] = requestId }
+        if let question { extra["question"] = question }
+        let title = live.record.windowName
+        Task { await push.notify(title: title, body: body, sessionId: id, userId: nil, kind: kind,
+                                 category: category, extra: extra) }
+    }
+
+    /// An Ops push for a session on this server (POST /push/notify): sets `notified` and gets the
+    /// Reply · Mark read buttons. False for an unknown session.
+    func notifyOps(id: String, title: String, body: String) async -> Bool {
+        guard let push, let live = sessions[id] else { return false }
+        setNotified(live)
+        await push.notify(title: title, body: body, sessionId: id, userId: nil, kind: .ops,
+                          category: PushContent.Category.reply)
+        return true
     }
 
     /// Remember the context window the CLI reports per model and apply it to every session on it.
@@ -703,12 +762,16 @@ actor SessionManager {
         }
     }
 
-    enum AnswerOutcome: Equatable { case answered, noPendingQuestion, missingAnswer, failed }
+    enum AnswerOutcome: Equatable { case answered, noPendingQuestion, missingAnswer, failed, stale }
+
+    /// Approve / cancel with a request id (docs/spec-notifications.md → Stale requests).
+    enum PendingAction: Equatable { case done, failed, stale }
 
     /// Answer the pending AskUserQuestion with one answer per question (option labels joined
     /// with ", " for multi-select, or free "Other" text). Keys are the question texts.
-    func answerQuestion(id: String, answers: [String: String]) -> AnswerOutcome {
+    func answerQuestion(id: String, answers: [String: String], requestId: String? = nil) -> AnswerOutcome {
         guard let live = sessions[id] else { return .failed }
+        if let requestId, live.pending?.requestId != requestId { return .stale }
         guard let pending = live.pending, pending.kind == .question else { return .noPendingQuestion }
         guard let process = live.process else { return .failed }
         var cleaned: [String: String] = [:]
@@ -728,11 +791,22 @@ actor SessionManager {
     }
 
     /// "Approve" in the app = press Enter at the prompt.
-    func approve(id: String) -> Bool {
-        guard let live = sessions[id] else { return false }
-        guard let pending = live.pending else { return true }
+    func approve(id: String, requestId: String?) -> PendingAction {
+        guard let live = sessions[id] else { return .failed }
+        if let requestId, live.pending?.requestId != requestId { return .stale }
+        guard let pending = live.pending else { return .done }
         noteInput(live)
-        return answer(pending, in: live, text: "Enter", sendEnter: false)
+        return answer(pending, in: live, text: "Enter", sendEnter: false) ? .done : .failed
+    }
+
+    func approve(id: String) -> Bool { approve(id: id, requestId: nil) != .failed }
+
+    /// Deny the pending request `requestId`; never interrupts a running turn.
+    func cancel(id: String, requestId: String) -> PendingAction {
+        guard let live = sessions[id] else { return .failed }
+        guard let pending = live.pending, pending.requestId == requestId else { return .stale }
+        noteInput(live)
+        return answer(pending, in: live, text: "Escape", sendEnter: false) ? .done : .failed
     }
 
     /// "Cancel" = Escape: decline a pending prompt, or interrupt the running turn.
@@ -751,6 +825,7 @@ actor SessionManager {
         live.deleted = true
         live.stopping = true
         live.process?.stop()
+        clearNotified(live)
         endTurnSpan(id, outcome: "deleted")  // telemetry
         persist()
         publishSessions()
@@ -1012,6 +1087,7 @@ actor SessionManager {
         guard let pending = live.pending else { return }
         process.respond(requestId: pending.requestId, allow: allow, updatedInput: updatedInput, denyMessage: message)
         live.pending = nil
+        pendingEnded(live)
         live.selectedOptions = []
         live.submitRequested = false
         setStatus(live, live.turnActive ? .working : .idle)
@@ -1091,7 +1167,7 @@ actor SessionManager {
         live.turnActive = false
         endLiveTurn(live)
         live.peerTurn = nil
-        live.pending = nil
+        if live.pending != nil { live.pending = nil; pendingEnded(live) }
         live.ready = false
         live.restartPending = false
         // Background tasks die with their process: any still listed were interrupted. The caller
@@ -1201,7 +1277,7 @@ actor SessionManager {
         live.turnActive = false
         endLiveTurn(live)
         live.peerTurn = nil
-        live.pending = nil
+        if live.pending != nil { live.pending = nil; pendingEnded(live) }
         if live.stopping || live.deleted {
             setStatus(live, .idle)
             return
@@ -1764,6 +1840,7 @@ actor SessionManager {
         case "control_cancel_request":
             if let rid = json["request_id"] as? String, live.pending?.requestId == rid {
                 live.pending = nil
+                pendingEnded(live)
                 setStatus(live, live.turnActive ? .working : .idle)
             }
 
@@ -1848,34 +1925,59 @@ actor SessionManager {
         requestRecap(live)
     }
 
-    /// "Needs you" push (docs/plan-watch-app.md): one per pending request.
-    /// "Blocked" push (docs/design-claude-uplift.md → Permissions (auto mode)): the first
-    /// auto-mode denial in a turn. Nothing waits on it; Claude carries on or explains.
+    /// "Blocked" push: the first auto-mode denial in a turn. Nothing waits on it; Claude carries
+    /// on or explains.
     private func notifyBlocked(_ live: LiveSession, _ event: SessionEvent) {
         guard let block = (event.toolResults ?? []).first(where: AutoModeBlock.isBlock) else { return }
         let toolName = live.events.lazy.compactMap(\.toolUse).last { $0.id == block.toolUseId }?.name ?? "tool"
         let body = AutoModeBlock.pushBody(toolName: toolName, content: block.content)
         print("[sessions] \(live.record.id): auto mode \(body)")
-        guard !live.blockPushedThisTurn, let push else { return }
+        guard !live.blockPushedThisTurn, push != nil else { return }
         live.blockPushedThisTurn = true
-        let title = live.record.windowName
-        let sessionId = live.record.id
-        Task { await push.notify(title: title, body: body, sessionId: sessionId, userId: nil) }
+        deliver(id: live.record.id, kind: .blocked, body: body, category: PushContent.Category.reply)
     }
 
+    /// "Needs you" push: one per pending request (docs/spec-notifications.md → Pushes).
     private func notifyNeedsYou(_ live: LiveSession) {
-        guard let push, let p = live.pending else { return }
-        let body: String
+        guard push != nil, let p = live.pending else { return }
+        let id = live.record.id, rid = p.requestId, path = claudePath, token = live.record.oauthToken
         switch p.kind {
+        case .tool:
+            let input = (try? JSONSerialization.jsonObject(with: p.inputJSON)) as? [String: Any] ?? [:]
+            deliver(id: id, kind: .tool, body: PushContent.toolBody(toolName: p.toolName, input: input),
+                    category: PushContent.Category.tool, requestId: rid)
+        case .plan:
+            let plan = p.planText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if plan.isEmpty {
+                deliver(id: id, kind: .plan, body: "Approve the plan?", category: nil, requestId: rid)
+            } else if let short = PushContent.shortPlan(plan) {
+                deliver(id: id, kind: .plan, body: short, category: PushContent.Category.plan, requestId: rid)
+            } else {
+                Task {
+                    let body = await PushSummarizer.body(for: plan, kind: .plan, claudePath: path, oauthToken: token)
+                    await self.deliver(id: id, kind: .plan, body: body, category: nil, requestId: rid)
+                }
+            }
         case .question:
-            let q = p.questions.first?.question.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            body = q.isEmpty ? "Claude has a question" : PushNotifier.summarize(q)
-        case .plan: body = "Approve the plan?"
-        case .tool: body = "Allow \(p.toolName)?"
+            let first = p.questions.first
+            let q = first?.question.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let only = p.questions.count == 1
+            let options = first?.options ?? []
+            let category = only ? PushContent.Category.question : nil
+            let exact = only ? first?.question : nil
+            if q.count <= PushContent.bodyLimit {
+                let body = PushContent.questionBody(question: q.isEmpty ? "Claude has a question" : q,
+                                                    options: options, onlyQuestion: only)
+                deliver(id: id, kind: .question, body: body, category: category, requestId: rid, question: exact)
+            } else {
+                Task {
+                    let line = await PushSummarizer.body(for: q, kind: .question, claudePath: path, oauthToken: token)
+                    let body = PushContent.questionBody(question: line, options: options, onlyQuestion: only)
+                    await self.deliver(id: id, kind: .question, body: body, category: category, requestId: rid,
+                                       question: exact)
+                }
+            }
         }
-        let title = live.record.windowName
-        let sessionId = live.record.id
-        Task { await push.notify(title: title, body: body, sessionId: sessionId, userId: nil) }
     }
 
     // MARK: - Recap (docs/plan-watch-app.md → Recap)
@@ -2142,6 +2244,7 @@ actor SessionManager {
             process: state, recap: live.record.recap,
             lastInputAt: live.record.lastInputAt ?? live.record.createdAt,
             unread: unread ? true : nil,
+            notified: live.record.notified,
             peerTurn: live.turnActive ? live.peerTurn : nil,
             peerTurnPeer: live.turnActive && live.peerTurn != nil ? live.peerTurnPeer : nil,
             backgroundTasks: background > 0 ? background : nil)
