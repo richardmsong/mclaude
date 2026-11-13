@@ -12,7 +12,7 @@ enum PushContent {
         static let reply = "MCLAUDE_REPLY"
     }
 
-    static let bodyLimit = 100          // a Haiku-written body
+    static let bodyLimit = 180          // a Haiku-written body: about a collapsed iPhone banner
     static let fallbackLimit = 220      // the fallback body
     static let shortPlanLimit = 300     // plain-text characters, newlines not counted
     static let toolSummaryLimit = 200
@@ -75,11 +75,11 @@ enum PushContent {
         return String(text.prefix(half)) + "\n…\n" + String(text.suffix(half))
     }
 
-    /// The model's reply as a body: the first non-empty line, quotes and markdown stripped,
-    /// cut at a word boundary with "…" past 100 characters. Nil when nothing is left.
+    /// The model's reply as a body: its lines joined with spaces, quotes and markdown stripped,
+    /// cut at a word boundary with "…" past the body limit. Nil when nothing is left.
     static func cleanModelBody(_ raw: String) -> String? {
-        guard var line = raw.split(whereSeparator: \.isNewline)
-            .map({ $0.trimmingCharacters(in: .whitespaces) }).first(where: { !$0.isEmpty }) else { return nil }
+        var line = raw.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: " ")
         for marker in ["**", "__", "`", "#"] { line = line.replacingOccurrences(of: marker, with: "") }
         line = line.trimmingCharacters(in: CharacterSet(charactersIn: "\"“”' ").union(.whitespaces))
         guard !line.isEmpty else { return nil }
@@ -114,9 +114,9 @@ enum PushSummarizer {
         default: what = "Claude's final reply at the end of a long task"
         }
         let prompt = """
-        Write the body of a phone notification about \(what). One plain line, at most \
-        \(PushContent.bodyLimit) characters, saying what happened or what's being asked, in the text's own terms. \
-        No preamble, no quotes, no markdown. Reply with the line only.
+        Write the body of a phone notification about \(what). One or two short sentences, at most \
+        \(PushContent.bodyLimit) characters together: what happened or what's being asked, and what's next if the \
+        text says so, in the text's own terms. No preamble, no quotes, no markdown. Reply with the body only.
 
         <text>
         \(PushContent.summarizerInput(text))

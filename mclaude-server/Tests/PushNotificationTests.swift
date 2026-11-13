@@ -46,8 +46,8 @@ final class PushNotificationTests: XCTestCase {
     }
 
     func testModelBodyIsCleanedAndCut() {
-        XCTAssertEqual(PushContent.cleanModelBody("\n  \"**Fixed** the `desync`; build 162 is up.\"\nextra"),
-                       "Fixed the desync; build 162 is up.")
+        XCTAssertEqual(PushContent.cleanModelBody("\n  \"**Fixed** the `desync`; build 162 is up.\n  Next: test it on device.\"\n"),
+                       "Fixed the desync; build 162 is up. Next: test it on device.")
         XCTAssertNil(PushContent.cleanModelBody("  \n\"\"\n"))
         let long = PushContent.cleanModelBody(String(repeating: "lorem ", count: 40))!
         XCTAssertLessThanOrEqual(long.count, PushContent.bodyLimit)
