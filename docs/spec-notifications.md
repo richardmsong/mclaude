@@ -8,6 +8,7 @@ How mclaude-server tells you a session needs you or finished, and how you act on
 |---|---|
 | Goal | Act from the notification, on the iPhone and the watch (2026-11-13). |
 | Noise | A notification goes away once you've read it anywhere (2026-11-13). |
+| Finished pushes | Every finished turn you haven't read gets one; no minimum duration (2026-11-13, replacing the 5-minute threshold: "Drop it entirely"). A reply that already fits is sent as is, so short turns cost no Haiku call. |
 | Body length | Bodies are written to fit the banner: one or two Haiku-written sentences, at most 180 characters, about what a collapsed iPhone banner shows (2026-11-13; raised from 100: "180 is good"). |
 | Tool permissions | The body shows the real command, never a summary: you decide on what will actually run (2026-11-13). |
 | Plans | Approve from the notification only when the whole plan fits: at most 300 characters of plain text. Longer plans open the app (2026-11-13). |
@@ -20,7 +21,7 @@ The server sends Apple push notifications to every registered device (the app re
 
 | Kind | When | Body | Buttons |
 |---|---|---|---|
-| `finished` | A turn that ran 5 minutes or more ends (the threshold is the server's `minTurnSeconds` setting). Not for interrupted turns or peer turns. | A summary of the turn's last reply (Bodies). With no reply text: `Finished after N min`. | Reply · Mark read |
+| `finished` | A turn ends, however long it ran. Not for interrupted turns or peer turns, and not when the session was read by the time the push is ready (Skipped when stale). | The turn's last reply when it fits in 180 characters (markdown markers removed, whitespace collapsed), else a summary of it (Bodies). With no reply text: `Finished after N s` under a minute, else `Finished after N min`. | Reply · Mark read |
 | `question` | A session starts waiting on a question. | The first question (Bodies). With exactly one question, a second line lists its options as written, joined with ` · `. | One question: Reply. Several: none. |
 | `plan` | A session starts waiting on plan approval. | Short plan: the whole plan. Long plan: a summary. No plan text: `Approve the plan?` | Short plan: Approve · Reject. Otherwise none. |
 | `tool` | A session starts waiting on a tool permission. | `Allow <tool>? <what it would run>`: the command, file path, pattern or prompt, whitespace collapsed, cut at 200 characters with `…`. Never summarized. | Allow · Deny |
@@ -31,11 +32,11 @@ The server sends Apple push notifications to every registered device (the app re
 `question`, `plan` and `tool` are the "needs you" pushes: one per pending request. A peer turn never sends `finished`. A pending request in a peer turn still sends its needs-you push, because it makes the turn no longer quiet.
 
 - **Short plan:** the plan with markdown markers (`**`, `__`, `` ` ``, `#`, `> `, leading `- ` / `* `) removed, blank lines dropped and spaces inside each line collapsed. It's short when that text is at most 300 characters, newlines not counted. The body is that text, lines kept.
-- **Skipped when stale:** a push whose body is being written (Bodies) isn't sent if, by the time the body is ready, its request is no longer pending (needs-you) or the session was read (`finished`).
+- **Skipped when stale:** a push isn't sent if, by the time its body is ready (right away, or after Bodies), its request is no longer pending (needs-you) or the session was read (`finished`).
 
 ### Bodies
 
-`finished` bodies, long plans, and questions over 180 characters are rewritten by a one-shot call to the Haiku model, run outside the session like session titles and recaps. It's a separate call from the recap, so a push never waits for a recap. A call takes about 8–12 seconds, so these pushes arrive that much later than the event.
+`finished` replies, long plans, and questions over 180 characters are rewritten by a one-shot call to the Haiku model, run outside the session like session titles and recaps. It's a separate call from the recap, so a push never waits for a recap. A call takes about 8–12 seconds, so these pushes arrive that much later than the event.
 
 - **Input:** what the push is about (the turn's last reply, the question, or the plan), up to 6,000 characters (a longer text keeps its first and last 3,000 characters).
 - **Output:** one or two short sentences, at most 180 characters together: what happened or what's being asked, and what's next when the text says so, in the session's own terms. No preamble, no quotes, no markdown. Line breaks in the reply become spaces; a longer reply is cut at a word boundary with `…`.
@@ -109,6 +110,7 @@ Removing a notification on the iPhone also removes its mirrored copy on the watc
 
 - The iPhone app marks a session read when its screen is shown with the app in the foreground and the session is unread **or notified**, so a notification for the session you're looking at goes away.
 - On the iPhone, a notification for the session on screen shows no banner (unchanged).
+- On the watch, a notification for the session whose screen is open (watch app in front) shows no banner and marks the session read, which clears it everywhere.
 
 ## Read aloud
 
