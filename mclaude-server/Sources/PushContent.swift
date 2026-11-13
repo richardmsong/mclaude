@@ -55,6 +55,17 @@ enum PushContent {
         return plain.isEmpty || length > shortPlanLimit ? nil : plain
     }
 
+    /// A `finished` body that needs no Haiku call: the reply when it fits (markdown removed,
+    /// whitespace collapsed), or "Finished after …" with no reply. Nil: summarize the reply.
+    static func finishedBodyWithoutSummary(reply: String, durationMs: Int) -> String? {
+        let plain = fallback(reply)
+        if plain.isEmpty {
+            let seconds = durationMs / 1000
+            return seconds < 60 ? "Finished after \(seconds) s" : "Finished after \(seconds / 60) min"
+        }
+        return plain.count <= bodyLimit ? plain : nil
+    }
+
     /// A question body: the question, plus its options on a second line when it's the only one.
     static func questionBody(question: String, options: [String], onlyQuestion: Bool) -> String {
         guard onlyQuestion, !options.isEmpty else { return question }

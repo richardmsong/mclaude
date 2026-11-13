@@ -42,7 +42,8 @@ struct SessionDetailView: View {
         }
         // Subscribed to the live turn the whole time the screen is open.
         .task { await store.followLive(sessionId) }
-        .onAppear { store.markRead(sessionId) }
+        .onAppear { store.markRead(sessionId); store.visibleSessionId = sessionId }
+        .onDisappear { if store.visibleSessionId == sessionId { store.visibleSessionId = nil } }
         .onChange(of: session?.since) { _, _ in if session != nil { store.markRead(sessionId) } }
         .onChange(of: session == nil) { _, gone in if gone { dismiss() } }
         // A new pending request starts with fresh selections; a new turn starts collapsed.

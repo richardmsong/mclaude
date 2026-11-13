@@ -6,7 +6,7 @@ import CryptoKit
 ///
 /// Config: ~/.mclaude/apns/config.json
 ///   {"keyId": "L9T69BWT57", "teamId": "Y63FV5M5D9", "topic": "com.rsong.mclaude.app",
-///    "keyPath": "~/.mclaude/apns/AuthKey_L9T69BWT57.p8", "minTurnSeconds": 300}
+///    "keyPath": "~/.mclaude/apns/AuthKey_L9T69BWT57.p8"}
 /// Devices: ~/.mclaude/apns/devices.json (written by POST /devices).
 actor PushNotifier {
     struct Config: Codable {
@@ -14,7 +14,6 @@ actor PushNotifier {
         var teamId: String
         var topic: String
         var keyPath: String
-        var minTurnSeconds: Int?
     }
 
     struct Device: Codable, Equatable {
@@ -34,7 +33,6 @@ actor PushNotifier {
         self.dir = dir
     }
 
-    var minTurnSeconds: Int { config?.minTurnSeconds ?? 300 }
     var isConfigured: Bool { config != nil && key != nil }
 
     func load() {
@@ -56,7 +54,7 @@ actor PushNotifier {
            let list = try? JSONDecoder.iso.decode([Device].self, from: data) {
             devices = list
         }
-        if isConfigured { print("[push] APNs ready (key \(config!.keyId), \(devices.count) device(s), min turn \(minTurnSeconds)s)") }
+        if isConfigured { print("[push] APNs ready (key \(config!.keyId), \(devices.count) device(s))") }
     }
 
     func register(token: String, environment: String, userId: String?) {

@@ -333,7 +333,7 @@ Images load only when they're on screen (`image` request, one per image), and th
 
 ### Notifications
 
-Tapping a MClaude notification on the watch opens the app on that session's screen. A notification's buttons (Allow, Reply, …) are handled by the watch app when the tap reaches it: it sends the matching relay action to the iPhone app (docs/spec-notifications.md → Acting from a notification).
+Tapping a MClaude notification on the watch opens the app on that session's screen. A notification for the session whose screen is already open shows no banner and marks the session read. A notification's buttons (Allow, Reply, …) are handled by the watch app when the tap reaches it: it sends the matching relay action to the iPhone app (docs/spec-notifications.md → Acting from a notification).
 
 ### Refreshing
 

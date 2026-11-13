@@ -70,7 +70,7 @@ In the four days after that, it went through 28 TestFlight builds.
 - Type `/` to pick a skill. Scroll back to the start of any conversation, copy any text, and export to Markdown, text or PDF.
 
 **Keeping track:**
-- A push notification when a long task (five minutes or more) finishes.
+- A push notification when a task finishes while you're not looking, with buttons to answer or approve right from it.
 - A context gauge and cost for each session, and a usage page for the day, week or month.
 - Sessions can message each other, and the app shows those messages as little cards with a thread view. Claude sessions can also see and drive each other through MClaude's MCP tools.
 

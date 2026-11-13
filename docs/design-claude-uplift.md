@@ -497,7 +497,7 @@ Added 2026-11-09 (Richard: peer-message traffic "reorders my entire recently upd
 - Peers are matched by Claude session id, else socket address, else Claude Code name.
 - The same rule is applied to history (after a restart, and to history pages), walking the events in order. Transcripts don't record turn ends, so a top-level user line that directly follows a tool result counts as delivered mid-turn (Claude takes messages only between a tool result and its next step), and any other top-level user line starts a turn. A turn-time event, where there is one, also ends a turn. On an older history page the pass starts fresh at the page, so a reply whose message was sent on an earlier page counts as a peer turn.
 - It stops being one when anything else reaches Claude during it: your message delivered mid-turn, or a question, permission or plan prompt (you're needed, so it's no longer quiet).
-- A peer turn never sets `unread`, and doesn't send the long-turn "finished" push.
+- A peer turn never sets `unread`, and doesn't send the "finished" push (docs/spec-notifications.md).
 - `lastInputAt` isn't touched by a peer turn, as by any non-input.
 
 **Read state.** It's kept on the server, so a session read on one device is read on all of them (iPhone, iPad, Watch).

@@ -21,6 +21,8 @@ final class WatchStore: NSObject {
     private(set) var localSeen: [String: Date] = [:]
     /// A tapped notification asks the list to open this session.
     var openRequest: String?
+    /// The session whose screen is open: its notifications show no banner (docs/spec-notifications.md → Clearing notifications).
+    var visibleSessionId: String?
     /// The live turn per session while its live view is open (docs/plan-watch-app.md → Live view).
     private(set) var live: [String: LiveTurn] = [:]
     /// When a pushed frame (or a live reply) last arrived, per session.
@@ -426,7 +428,15 @@ extension WatchStore: UNUserNotificationCenterDelegate {
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                             withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        Task { @MainActor in self.refresh() }
-        completionHandler([.banner, .sound, .list])
+        let id = notification.request.content.userInfo["sessionId"] as? String
+        Task { @MainActor in
+            self.refresh()
+            if let id, !id.isEmpty, id == self.visibleSessionId {
+                self.markRead(id)          // you're looking at it: no banner, and it's read
+                completionHandler([])
+            } else {
+                completionHandler([.banner, .sound, .list])
+            }
+        }
     }
 }
