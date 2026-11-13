@@ -63,6 +63,42 @@ struct InputBarView: View {
             }
         }
         .claudeCard(radius: Theme.radiusComposer)
+        #if DEBUG
+        // Simulator check (Ops F-42): `-MClaudeTypeAfterSend 430,470,…` sends a message, then types
+        // "Is th" one key per ~110 ms starting that many ms after each send, the way Richard
+        // started his next message right away.
+        .task {
+            guard let list = UserDefaults.standard.string(forKey: "MClaudeTypeAfterSend") else { return }
+            let delays = list.split(separator: ",").compactMap { Int($0) }
+            try? await Task.sleep(for: .seconds(8))
+            voiceMode = false
+            try? await Task.sleep(for: .seconds(1))
+            func composer() -> UITextView? {
+                let w = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
+                var stack: [UIView] = w.map { [$0] } ?? []
+                while let v = stack.popLast() {
+                    if let tv = v as? UITextView, tv.isEditable { return tv }
+                    stack.append(contentsOf: v.subviews)
+                }
+                return nil
+            }
+            for d in delays {
+                guard let tv = composer() else { return }
+                tv.becomeFirstResponder()
+                tv.insertText("probe \(d)")
+                try? await Task.sleep(for: .milliseconds(600))
+                submitText()
+                try? await Task.sleep(for: .milliseconds(d))
+                for ch in ["I", "s", " ", "t", "h"] {
+                    composer()?.insertText(ch)
+                    try? await Task.sleep(for: .milliseconds(110))
+                }
+                try? await Task.sleep(for: .seconds(2))
+                composer()?.text = ""; text = ""
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+        #endif
         .padding(.horizontal, 10)
         .padding(.top, 6)
         .padding(.bottom, 6)

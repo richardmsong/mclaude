@@ -87,7 +87,7 @@ Added 2026-11-08: build 124 crashed in the foreground (an Objective-C exception 
   - **Keyboard-side writes to the text view** (typing, autocorrect or prediction commits, dictation): the text, its length, whether it equals the sent message, and whether marked text is present.
   - **Programmatic writes to the text view** (SwiftUI pushing the model's text into UIKit): the view's text is sampled every frame and before every other entry, so a change with no keyboard behind it is recorded with the time it was first seen, at most one frame late.
   - **Marked text starting or ending.**
-- **Checks** at 0.1, 0.5 and 1.0 s compare the model's text with the text view's text.
+- **Checks** at 0.1, 0.5 and 1.0 s compare the model's text with the text view's text. A check that finds them apart within 250 ms of a keystroke the model hasn't caught up with yet (`check_deferred` in the timeline) runs again 250 ms later, up to 3 times. SwiftUI takes tens of milliseconds to carry a keystroke into the binding. Ops F-42 (build 159): Richard started his next message 0.51 s after sending, the 0.5 s check landed 35 ms after the keystroke and 52 ms before the model caught up, and it was reported as a desync. In the simulator, typing right after a send hit the same gap at the 1.0 s check (1 of 10 sends); with the recheck, 0 of 10.
 - **On a mismatch:**
   - One log record with event `mclaude.rule.broken` and rule `composer_desync`, carrying the full timeline as JSON.
   - The screenshot is captured at the first failed check and uploaded through the server's existing screenshot upload. Its server path arrives as a `mclaude.rule.screenshot` record in the same trace (`uploaded` false if the upload failed).
