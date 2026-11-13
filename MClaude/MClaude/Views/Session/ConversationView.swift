@@ -394,9 +394,9 @@ struct ConversationView: View {
     private func pinToBottom(_ proxy: ScrollViewProxy, animated: Bool, reason: String) {
         TranscriptProbe.shared.note(.scrolls, ["source": "pin", "animated": animated, "reason": reason])   // telemetry
         if animated {
-            withAnimation { proxy.scrollTo("bottom", anchor: .bottomLeading) }
+            withAnimation { proxy.scrollTo("bottom", anchor: .topLeading) }
         } else {
-            proxy.scrollTo("bottom", anchor: .bottomLeading)
+            proxy.scrollTo("bottom", anchor: .topLeading)
         }
         Task { @MainActor in
             for delay in [120, 250, 500] {
@@ -404,7 +404,7 @@ struct ConversationView: View {
                 guard isNearBottom, !userScrolling else { return }
                 if sentinelVisible { continue }   // looks settled; check again in case rows grow
                 TranscriptProbe.shared.note(.scrolls, ["source": "repin", "delay_ms": delay])   // telemetry
-                proxy.scrollTo("bottom", anchor: .bottomLeading)
+                proxy.scrollTo("bottom", anchor: .topLeading)
             }
         }
     }
@@ -449,24 +449,6 @@ struct ConversationView: View {
         }
     }
 
-    /// Where the lazy history ends and the normally laid-out newest rows begin: the last 15 to 21
-    /// rows are laid out normally, and the cut moves in steps of 7, so a row only crosses from one
-    /// stack to the other (and is rebuilt) once per 7 new rows. 40 to 59 (builds 138-151) made
-    /// every session switch build them all at once (Ops F-30); the blank-screen repro is clean
-    /// with as few as 10.
-    static var eagerRows: Int {
-        #if DEBUG
-        // Simulator check (Ops F-30): `-MClaudeEagerRows N` overrides the size.
-        let n = UserDefaults.standard.integer(forKey: "MClaudeEagerRows")
-        if n > 0 { return n }
-        #endif
-        return 15
-    }
-    static func eagerCut(_ count: Int) -> Int {
-        let step = max(5, eagerRows / 2)
-        return max(0, ((count - eagerRows) / step) * step)
-    }
-
     /// Scroll so the card that delivered `focus.findingId` is at the top, ring it, and stop
     /// following the bottom. Not in the transcript (still queued, or cleared): stay at the bottom.
     private func land(on focus: FindingFocus, _ proxy: ScrollViewProxy) async {
@@ -484,14 +466,14 @@ struct ConversationView: View {
         isNearBottom = false
         jumpWatch.awayOnPurpose = true
         TranscriptProbe.shared.note(.scrolls, ["source": "finding_focus", "finding": focus.findingId])   // telemetry
-        proxy.scrollTo(id, anchor: .topLeading)
+        proxy.scrollTo(id, anchor: .bottomLeading)
         findingHighlight.ring(eventId: id, findingId: focus.findingId)
         // Rows above the target settle to their real heights: re-aim until the user takes over
         for delay in [120, 250, 500] {
             try? await Task.sleep(for: .milliseconds(delay))
             guard !Task.isCancelled, !userScrolling, !isNearBottom else { return }
             TranscriptProbe.shared.note(.scrolls, ["source": "finding_reaim", "delay_ms": delay])   // telemetry
-            proxy.scrollTo(id, anchor: .topLeading)
+            proxy.scrollTo(id, anchor: .bottomLeading)
         }
     }
 
@@ -570,56 +552,17 @@ struct ConversationView: View {
         let items = timelineItems
         let lastTurnGroups = Self.liveGroupIds(items, running: true)
         let liveIds = sessionWorking ? lastTurnGroups.filter { !finishedTurnGroups.contains($0) } : []
-        let cut = Self.eagerCut(items.count)
         return ScrollViewReader { proxy in
             ScrollView {
-                // Older history is lazy; the newest rows are laid out normally (docs/design-claude-
-                // uplift.md → Transcript list; Ops F-15). A lazy stack guesses the heights of rows
-                // it hasn't built, and with some rows thousands of points tall (long replies, tool
-                // output, an expanded work group) the guesses are far off; pinned to the bottom it
-                // then shows a spot where it builds no rows: a blank screen that no scroll call
-                // fixes. With the rows near the bottom measured for real, the bottom is exact.
-                VStack(alignment: .leading, spacing: 2) {
+                // A flipped list (docs/design-claude-uplift.md → Transcript list; Ops F-40): the
+                // scroll view is turned upside down and each row turned back, so the newest row sits
+                // at offset 0 and older history extends away from it. A lazy stack guesses the
+                // heights of rows it hasn't built; with rows thousands of points tall the guesses
+                // are far off and keep being revised. Bottom-pinned, every revision moved the bottom
+                // (jumps, blanks, a runaway layout loop that got the app killed: F-38–F-41). Here
+                // the revisions land in the far, old end and the newest row doesn't move.
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    if let onLoadOlder {
-                        HistoryTopRow(complete: historyComplete, hasEvents: !events.isEmpty, gate: historyGate) {
-                            // Keep the reader's place: re-anchor on the row that was first. If the
-                            // bottom is on screen too (a short conversation), stay at the bottom.
-                            let anchor = items.first?.id
-                            let added = await onLoadOlder()
-                            if added {
-                                // After the prepended rows are laid out, not in the same update
-                                try? await Task.sleep(for: .milliseconds(30))
-                                if sentinelVisible {
-                                    TranscriptProbe.shared.note(.scrolls, ["source": "history_bottom"])   // telemetry
-                                    proxy.scrollTo("bottom", anchor: .bottomLeading)
-                                } else if let anchor {
-                                    TranscriptProbe.shared.note(.scrolls, ["source": "history_anchor"])   // telemetry
-                                    proxy.scrollTo(anchor, anchor: .topLeading)
-                                }
-                            }
-                            return added
-                        }
-                        .padding(.horizontal, 16)
-                    }
-                    ForEach(items[..<cut], id: \.id) { item in
-                        timelineRow(item, liveGroupId: liveIds.last)
-                            .padding(.horizontal, 16)
-                            .transcriptRowProbe(id: item.id, kind: Self.probeKind(item.kind))   // telemetry
-                    }
-                }
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: {
-                    TranscriptProbe.shared.stackFrame(lazy: true, $0)   // telemetry (Ops F-37)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(items[cut...], id: \.id) { item in
-                        timelineRow(item, liveGroupId: liveIds.last)
-                            .padding(.horizontal, 16)
-                            .transcriptRowProbe(id: item.id, kind: Self.probeKind(item.kind))   // telemetry
-                    }
-                    // Visibility from geometry, not onAppear/onDisappear: outside a lazy stack those
-                    // fire once, so the sentinel stayed "on screen" and every scroll the user ended
-                    // turned following back on (new messages snapped a scrolled-up reader down).
+                    // The newest end. Visibility from geometry, not onAppear/onDisappear (Ops F-15).
                     Color.clear.frame(height: 1).id("bottom")
                         .onGeometryChange(for: Bool.self) { proxy in
                             guard let visible = proxy.bounds(of: .scrollView) else { return false }
@@ -631,17 +574,31 @@ struct ConversationView: View {
                                 isNearBottom = true
                                 jumpWatch.awayOnPurpose = false
                             } else if !Self.tracksScrollPhase || userScrolling {
-                                // New content pushing the bottom off screen must not stop
+                                // New content pushing the newest end off screen must not stop
                                 // following; only a user scroll does (scroll phase, iOS 18+).
                                 isNearBottom = false
                             } else {
-                                watchLeftBottom(proxy)   // still following, bottom gone: get it back
+                                watchLeftBottom(proxy)   // still following, newest end gone: get it back
                             }
                         }
+                    ForEach(items.reversed(), id: \.id) { item in
+                        timelineRow(item, liveGroupId: liveIds.last)
+                            .padding(.horizontal, 16)
+                            .flippedRow()
+                            .transcriptRowProbe(id: item.id, kind: Self.probeKind(item.kind))   // telemetry
+                    }
+                    if let onLoadOlder {
+                        // At the far (top) end. Older rows are added beyond it, away from the
+                        // reader, so nothing on screen moves and no re-anchoring is needed.
+                        HistoryTopRow(complete: historyComplete, hasEvents: !events.isEmpty, gate: historyGate) {
+                            await onLoadOlder()
+                        }
+                        .padding(.horizontal, 16)
+                        .flippedRow()
+                    }
                 }
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: {
-                    TranscriptProbe.shared.stackFrame(lazy: false, $0)   // telemetry (Ops F-37)
-                }
+                    TranscriptProbe.shared.stackFrame(lazy: true, $0)   // telemetry (Ops F-37)
                 }
                 // The 16pt side padding is inside each row (above), not around the stack, so every
                 // scroll target (each row and the bottom sentinel) starts at x = 0. With the padding
@@ -656,15 +613,12 @@ struct ConversationView: View {
                 .containerRelativeFrame(.horizontal, alignment: .leading)
                 .transcriptColumnProbe()   // telemetry: left-edge glitch evidence
             }
-            // Leading anchors, here and in every scrollTo: a centred anchor (.bottom/.top) splits any
-            // excess content width, shifting the whole column left by its padding (the
-            // "left-adjusted" glitch).
-            .defaultScrollAnchor(.bottomLeading)
+            // Leading anchors in every scrollTo: a centred anchor splits any excess content width,
+            // shifting the whole column left by its padding (the "left-adjusted" glitch). In the
+            // flipped list, "bottomLeading" is the visual top and "topLeading" the visual bottom.
+            .flippedTranscript()
             .transcriptViewportProbe(sessionId: sessionId, eventCount: events.count)   // telemetry
             .background(Theme.bgPage)
-            .refreshable {
-                await onRefresh?()
-            }
             // While idle, the last turn's groups are a finished turn's. Recorded before the next
             // turn starts, because its working status can land before its user event, and in that
             // update the old groups would otherwise count as live and expand. Opened mid-turn
@@ -708,7 +662,7 @@ struct ConversationView: View {
                 // Streaming growth of the last message
                 if isNearBottom {
                     TranscriptProbe.shared.note(.scrolls, ["source": "stream_follow"])   // telemetry
-                    proxy.scrollTo("bottom", anchor: .bottomLeading)
+                    proxy.scrollTo("bottom", anchor: .topLeading)
                 }
             }
             .onChange(of: pendingMessages.count) { old, new in
@@ -732,43 +686,17 @@ struct ConversationView: View {
                 // ...and if they ended at the top, load older history
                 historyGate.scrollEnded += 1
             })
-            // Blank screen: lazy rows realized at their real height can leave the offset past
-            // the end of the content. Snap back to the bottom when that happens on its own.
-            .modifier(OverscrollRecovery(isUserScrolling: { userScrolling }) {
-                TranscriptProbe.shared.note(.scrolls, ["source": "overscroll_recovery"])   // telemetry
-                proxy.scrollTo("bottom", anchor: .bottomLeading)
-            })
             .task(id: focusFinding) {
                 guard let focus = focusFinding else { return }
                 await land(on: focus, proxy)
             }
             #if DEBUG
-            // Simulator check (Ops F-35): `-MClaudeStaleSentinel YES` marks the bottom sentinel
+            // Simulator check (Ops F-35): `-MClaudeStaleSentinel YES` marks the newest-end sentinel
             // off screen 3s after the transcript appears (the stale state seen on the phone), as
-            // if it had just gone off while following. `overscroll` (Ops F-36): instead, puts the
-            // offset 380pt past the end and brings it back to the bottom over 0.1s.
+            // if it had just gone off while following.
             .task {
-                // `away`: first scroll the newest rows off screen (the bottom really is gone)
-                guard let mode = UserDefaults.standard.string(forKey: "MClaudeStaleSentinel"), !exportMode else { return }
+                guard UserDefaults.standard.bool(forKey: "MClaudeStaleSentinel"), !exportMode else { return }
                 try? await Task.sleep(for: .seconds(3))
-                if mode == "overscroll", let sv = TranscriptProbe.transcriptScrollView(viewportWidth: nil) {
-                    // F-36: a drag leaves the offset 380pt past the end; once the drag is over it
-                    // comes back to the bottom over 0.1s
-                    let end = sv.contentSize.height + sv.adjustedContentInset.bottom - sv.bounds.height
-                    scrollMotion.userMoving = true; userScrolling = true
-                    sv.setContentOffset(CGPoint(x: 0, y: end + 380), animated: false)
-                    try? await Task.sleep(for: .milliseconds(50))
-                    scrollMotion.userMoving = false; userScrolling = false
-                    for k in 1...7 {
-                        try? await Task.sleep(for: .milliseconds(15))
-                        sv.setContentOffset(CGPoint(x: 0, y: end + 380 * CGFloat(7 - k) / 7), animated: false)
-                    }
-                    return
-                }
-                if mode == "away", let sv = TranscriptProbe.transcriptScrollView(viewportWidth: nil) {
-                    sv.setContentOffset(CGPoint(x: 0, y: max(-sv.adjustedContentInset.top, sv.contentOffset.y - 600)), animated: false)
-                    try? await Task.sleep(for: .milliseconds(300))
-                }
                 sentinelVisible = false
                 TranscriptProbe.shared.bottomSentinel(false)
                 watchLeftBottom(proxy)
@@ -780,7 +708,7 @@ struct ConversationView: View {
                 guard let newId, isNearBottom else { return }
                 jumpWatch.awayOnPurpose = true
                 TranscriptProbe.shared.note(.scrolls, ["source": "question"])   // telemetry
-                withAnimation { proxy.scrollTo(newId, anchor: .topLeading) }
+                withAnimation { proxy.scrollTo(newId, anchor: .bottomLeading) }
             }
             // Scroll jump probe, `moved` (telemetry; never changes the screen)
             .modifier(JumpDetector(motion: scrollMotion, watch: jumpWatch,
@@ -794,7 +722,7 @@ struct ConversationView: View {
                                     questionVisible: $pendingQuestionVisible) { id in
                     TranscriptProbe.shared.note(.scrolls, ["source": "question_pill"])   // telemetry
                     jumpWatch.awayOnPurpose = true
-                    withAnimation { proxy.scrollTo(id, anchor: .topLeading) }
+                    withAnimation { proxy.scrollTo(id, anchor: .bottomLeading) }
                 }
             }
         }
@@ -2748,6 +2676,38 @@ extension ConversationView {
     }
 }
 
+extension View {
+    /// The transcript's scroll view, upside down: offset 0 is the newest end (Ops F-40).
+    func flippedTranscript() -> some View { modifier(FlippedTranscript()) }
+    /// A row inside it, turned back upright.
+    func flippedRow() -> some View { scaleEffect(x: 1, y: -1) }
+}
+
+/// The flip itself. The scroll edge effect (iOS 26's blur under the bars) is drawn in the scroll
+/// view's own coordinates, so flipped it would sit at the wrong edge: hide it.
+private struct FlippedTranscript: ViewModifier {
+    func body(content: Content) -> some View {
+        Group {
+            if #available(iOS 26.0, *) {
+                content.scrollEdgeEffectHidden(true, for: .all).scaleEffect(x: 1, y: -1)
+            } else {
+                content.scaleEffect(x: 1, y: -1)
+            }
+        }
+        // In its place, a fade under the status bar and the header, where older text scrolls
+        // beneath them
+        .overlay(alignment: .top) {
+            LinearGradient(stops: [.init(color: Theme.bgPage, location: 0),
+                                   .init(color: Theme.bgPage.opacity(0.92), location: 0.62),
+                                   .init(color: Theme.bgPage.opacity(0), location: 1)],
+                           startPoint: .top, endPoint: .bottom)
+                .frame(height: 150)
+                .ignoresSafeArea(edges: .top)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
 /// Is the transcript moving? Written from scroll-phase callbacks, read by tap handlers. A plain
 /// class (not observed), so updating it never re-renders anything.
 final class ScrollMotion {
@@ -2800,8 +2760,12 @@ private struct JumpDetector: ViewModifier {
         var contentHeight: CGFloat
         var containerHeight: CGFloat
         var insetBottom: CGFloat
-        /// Bottom-anchored offset: where the offset sits when scrolled to the end.
-        var end: CGFloat { contentHeight + insetBottom - containerHeight }
+        /// What scroll anchoring explains. In the flipped list (Ops F-40) the newest end is offset
+        /// 0: while the reader is there, rows changing elsewhere don't move the offset; while they
+        /// read older history, SwiftUI keeps their row in place by moving the offset by exactly
+        /// the content height change. So a step counts only for its offset change minus the
+        /// content height change.
+        var end: CGFloat { contentHeight }
         var dict: [String: Double] {
             ["offset_y": Double(offsetY), "content_height": Double(contentHeight),
              "visible_height": Double(containerHeight), "inset_bottom": Double(insetBottom)]

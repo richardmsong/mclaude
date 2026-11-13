@@ -222,8 +222,8 @@ final class TranscriptProbe {
     /// having left the bottom), so the jump checks confirm against this. nil: no scroll view found.
     func scrollViewShowsBottom(slack: CGFloat = 12) -> Bool? {
         guard let sv = Self.transcriptScrollView(viewportWidth: viewport?.width) else { return nil }
-        let visibleBottom = sv.contentOffset.y + sv.bounds.height - sv.adjustedContentInset.bottom
-        return visibleBottom >= sv.contentSize.height - slack
+        // The flipped list (Ops F-40): the newest end is the scroll view's start
+        return sv.contentOffset.y <= -sv.adjustedContentInset.top + slack
     }
 
     // MARK: - Scroll jump probe (docs/plan-observability.md → Scroll jump probe)
