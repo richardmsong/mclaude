@@ -51,7 +51,11 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
         let task = UIApplication.shared.beginBackgroundTask(withName: "watch-relay")
         Task {
             var reply: [String: Any] = [:]
-            if type == WatchSnapshot.requestAction { reply["ok"] = await perform(message) }
+            if type == WatchSnapshot.requestAction {
+                let outcome = await perform(message)
+                reply["ok"] = outcome == .ok
+                if outcome == .stale { reply["error"] = "stale" }   // docs/spec-notifications.md → Stale requests
+            }
             if type == WatchSnapshot.requestMarkRead { reply["ok"] = await markRead(message["id"] as? String) }
             if type == WatchSnapshot.requestCreate {
                 if let id = await create(message["cwd"] as? String) { reply["id"] = id } else { reply["error"] = "server" }
@@ -62,6 +66,26 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
             replyHandler(reply)
             // The watch shows this "last known state" the next time it opens.
             try? WCSession.default.updateApplicationContext([WatchSnapshot.messageKey: data])
+            if task != .invalid { UIApplication.shared.endBackgroundTask(task) }
+        }
+    }
+
+    /// A notification button tapped on the watch while the iPhone wasn't reachable from it, queued
+    /// with `transferUserInfo` (docs/spec-notifications.md → What a button does). Failures post the
+    /// local notification here, since the watch gets no reply.
+    func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
+        let type = userInfo[WatchSnapshot.requestKey] as? String
+        guard type == WatchSnapshot.requestAction || type == WatchSnapshot.requestMarkRead,
+              let id = userInfo["id"] as? String else { return }
+        let title = userInfo["title"] as? String ?? ""
+        let button = userInfo["button"] as? String ?? ""
+        let task = UIApplication.shared.beginBackgroundTask(withName: "watch-push-action")
+        Task {
+            let outcome: ActionOutcome = type == WatchSnapshot.requestMarkRead
+                ? (await markRead(id) ? .ok : .failed) : await perform(userInfo)
+            if outcome != .ok {
+                PushActions.postFailure(sessionId: id, title: title, button: button, stale: outcome == .stale)
+            }
             if task != .invalid { UIApplication.shared.endBackgroundTask(task) }
         }
     }
@@ -357,20 +381,25 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
         return nil
     }
 
-    /// Run a watch action against the server (docs/plan-watch-app.md → Relay → Action).
-    private func perform(_ message: [String: Any]) async -> Bool {
+    enum ActionOutcome { case ok, failed, stale }
+
+    /// Run a watch action against the server (docs/plan-watch-app.md → Relay → Action). An optional
+    /// `requestId` (from a notification button) goes to approve, deny and answer; a 409 then means
+    /// the request is no longer pending (docs/spec-notifications.md → Stale requests).
+    private func perform(_ message: [String: Any]) async -> ActionOutcome {
         guard let client = client(), let id = message["id"] as? String,
-              let action = message["action"] as? String else { return false }
+              let action = message["action"] as? String else { return .failed }
+        let requestId = message["requestId"] as? String
         _ = await markRead(id)   // an action also marks it read
         do {
             switch action {
             case "answer":
-                guard let answers = message["answers"] as? [String: String], !answers.isEmpty else { return false }
-                try await client.answerQuestion(id: id, answers: answers)
+                guard let answers = message["answers"] as? [String: String], !answers.isEmpty else { return .failed }
+                try await client.answerQuestion(id: id, answers: answers, requestId: requestId)
             case "approve":
-                try await client.approve(id: id)
+                try await client.approve(id: id, requestId: requestId)
             case "deny":
-                try await client.cancel(id: id)
+                try await client.cancel(id: id, requestId: requestId)
             case "continue":
                 _ = try await client.sendInput(id: id, text: "Continue.")
             case "stop":
@@ -381,7 +410,7 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
                 let text = (message["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else {
                     VoiceProbe.watchReply(sessionId: id, message: message, sent: nil, error: nil)   // telemetry
-                    return false
+                    return .failed
                 }
                 do {
                     _ = try await client.sendInput(id: id, text: text)
@@ -391,11 +420,11 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
                     throw error
                 }
             default:
-                return false
+                return .failed
             }
-            return true
+            return .ok
         } catch {
-            return false
+            return (error as? APIError)?.isConflict == true ? .stale : .failed
         }
     }
 
@@ -407,7 +436,9 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
 
     // MARK: - Snapshot
 
-    private func client() -> APIClient? { serverConfig().map { APIClient(config: $0) } }
+    /// A client for the saved server settings (nil when not signed in). Also used by notification
+    /// buttons, which can run before the app's own state exists.
+    func client() -> APIClient? { serverConfig().map { APIClient(config: $0) } }
 
     /// The saved server settings (nil when not signed in).
     private func serverConfig() -> ServerConfig? {
@@ -426,6 +457,7 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
         guard let sessions = try? await client.fetchSessions() else {
             return WatchSnapshot(fetchedAt: Date(), error: .server, sessions: lock.withLock { lastGood })
         }
+        AppDelegate.clearRead(sessions: sessions)   // docs/spec-notifications.md → Clearing notifications
         // The drawer's order: newest last input first, the Ops session last
         let ordered = sessions.filter { !$0.isOps }.sorted(by: sessionOrder) + sessions.filter(\.isOps)
         let base = ordered.map { WatchSession($0, lastText: nil) }

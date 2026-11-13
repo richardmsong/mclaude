@@ -67,6 +67,7 @@ struct ClaudeSession: Codable, Sendable {
     // docs/design-claude-uplift.md → Session order, read state and background work (managed sessions only)
     var lastInputAt: Date? = nil    // the last time the user gave the session input
     var unread: Bool? = nil         // a finished turn not seen yet; omitted when false
+    var notified: Bool? = nil       // a push went out and the session wasn't read since (docs/spec-notifications.md)
     var peerTurn: String? = nil     // during a peer turn: display name of the peer that started it
     var peerTurnPeer: String? = nil // …and that peer's Claude session id, when resolved (the app shows its session name)
     var backgroundTasks: Int? = nil // background tasks still running; omitted when 0

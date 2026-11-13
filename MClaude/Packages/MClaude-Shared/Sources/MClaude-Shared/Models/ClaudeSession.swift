@@ -109,6 +109,9 @@ public struct ClaudeSession: Codable, Identifiable, Sendable {
     public let lastInputAt: Date?
     /// A turn finished that you haven't seen (server-side read state; nil = read).
     public let unread: Bool?
+    /// The server pushed a notification for this session that hasn't been read yet (nil = no /
+    /// older server / k8s). docs/spec-notifications.md → Clearing notifications.
+    public let notified: Bool?
     /// During a turn a peer message started: the peer's display name.
     public let peerTurn: String?
     /// …and the peer's Claude session id, when resolved (so its session name can be shown).
@@ -120,6 +123,8 @@ public struct ClaudeSession: Codable, Identifiable, Sendable {
     public var orderDate: Date { lastInputAt ?? lastActivity }
 
     public var isUnread: Bool { unread == true }
+
+    public var isNotified: Bool { notified == true }
 
     public var runningBackgroundTasks: Int { max(0, backgroundTasks ?? 0) }
 

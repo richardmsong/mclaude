@@ -158,49 +158,13 @@ enum SessionRecapper {
     static func generate(firstPrompt: String?, recent: String, pending: String?,
                          claudePath: String, oauthToken: String?) async -> SessionRecap? {
         let prompt = prompt(firstPrompt: firstPrompt, recent: recent, pending: pending)
-        let raw: String? = await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                continuation.resume(returning: run(prompt: prompt, claudePath: claudePath, oauthToken: oauthToken))
-            }
-        }
+        let raw = await HaikuOneShot.run(prompt: prompt, claudePath: claudePath, oauthToken: oauthToken,
+                                         scratch: "mclaude-recaps", timeout: timeout, label: "recap")
         guard let raw else { return nil }
         guard let recap = parse(raw) else {
             print("[recap] unparseable reply: \(raw.prefix(200))")
             return nil
         }
         return recap
-    }
-
-    /// Same process handling as SessionTitler.run. Returns raw stdout, nil on error/timeout.
-    private static func run(prompt: String, claudePath: String, oauthToken: String?) -> String? {
-        let scratch = NSTemporaryDirectory() + "mclaude-recaps"
-        try? FileManager.default.createDirectory(atPath: scratch, withIntermediateDirectories: true)
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: claudePath)
-        process.arguments = ["-p", prompt, "--model", "haiku", "--output-format", "text", "--no-session-persistence"]
-        process.currentDirectoryURL = URL(fileURLWithPath: scratch)
-        var env = ProcessInfo.processInfo.environment
-        if let oauthToken { env["CLAUDE_CODE_OAUTH_TOKEN"] = oauthToken }
-        let extra = ["/opt/homebrew/bin", "/usr/local/bin", "\(NSHomeDirectory())/.local/bin", "/usr/bin", "/bin"]
-        env["PATH"] = (extra + (env["PATH"]?.split(separator: ":").map(String.init) ?? [])).joined(separator: ":")
-        process.environment = env
-        let out = Pipe()
-        process.standardOutput = out
-        process.standardError = FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
-
-        let done = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in done.signal() }
-        do { try process.run() } catch { return nil }
-        let deadline = DispatchTime.now() + timeout
-        if done.wait(timeout: deadline) == .timedOut {
-            process.terminate()
-            print("[recap] recap timed out")
-            return nil
-        }
-        guard process.terminationStatus == 0 else { return nil }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        return String(decoding: data, as: UTF8.self)
     }
 }

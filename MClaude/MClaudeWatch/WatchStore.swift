@@ -43,6 +43,7 @@ final class WatchStore: NSObject {
             localSeen = saved.mapValues { Date(timeIntervalSince1970: $0) }
         }
         UNUserNotificationCenter.current().delegate = self
+        UNUserNotificationCenter.current().setNotificationCategories(PushActions.categories)
         if WCSession.isSupported() {
             WCSession.default.delegate = self
             WCSession.default.activate()
@@ -142,6 +143,49 @@ final class WatchStore: NSObject {
         }
         localSeen[id] = Date()
         return reply["ok"] as? Bool == true
+    }
+
+    /// A notification button tapped on the watch: the matching relay request to the iPhone app,
+    /// which makes the server call (docs/spec-notifications.md → What a button does). When the
+    /// iPhone isn't reachable from here (e.g. the watch app runs in the background), the request
+    /// is queued with `transferUserInfo` and the iPhone app reports any failure itself.
+    func notificationAction(_ button: String, session id: String, title: String, requestId: String?,
+                            question: String?, text: String?) async {
+        let reply = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var message: [String: Any] = ["id": id, WatchSnapshot.requestKey: WatchSnapshot.requestAction]
+        switch button {
+        case PushActions.allow, PushActions.approve: message["action"] = "approve"
+        case PushActions.deny, PushActions.reject: message["action"] = "deny"
+        case PushActions.reply:
+            guard !reply.isEmpty else { return }   // empty Reply does nothing
+            if let question, !question.isEmpty {
+                message["action"] = "answer"
+                message["answers"] = [question: reply]
+            } else {
+                message["action"] = "reply"
+                message["text"] = reply
+            }
+        case PushActions.markRead: message[WatchSnapshot.requestKey] = WatchSnapshot.requestMarkRead
+        default: return
+        }
+        if let requestId, !requestId.isEmpty { message["requestId"] = requestId }
+        localSeen[id] = Date()
+        // Launched in the background for this button: give the relay a moment to activate.
+        for _ in 0..<20 where !activated { try? await Task.sleep(for: .milliseconds(250)) }
+        guard activated else { return PushActions.postFailure(sessionId: id, title: title, button: button, stale: false) }
+        guard WCSession.default.isReachable else {
+            message["title"] = title
+            message["button"] = button
+            WCSession.default.transferUserInfo(message)
+            return
+        }
+        guard let answer = await request(message, timeout: 20) else {
+            return PushActions.postFailure(sessionId: id, title: title, button: button, stale: false)
+        }
+        applyReplySnapshot(answer)
+        if answer["ok"] as? Bool != true {
+            PushActions.postFailure(sessionId: id, title: title, button: button, stale: answer["error"] as? String == "stale")
+        }
     }
 
     /// Send one request to the iPhone app and wait for its reply (nil: unreachable, error or timeout).
@@ -353,15 +397,31 @@ extension WatchStore: WCSessionDelegate {
 }
 
 extension WatchStore: UNUserNotificationCenterDelegate {
-    // Tapping a MClaude notification opens that session (docs/plan-watch-app.md → Notifications).
+    // Tapping a MClaude notification opens that session (docs/plan-watch-app.md → Notifications);
+    // a button goes to the iPhone app (docs/spec-notifications.md → What a button does).
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                             withCompletionHandler completionHandler: @escaping () -> Void) {
-        let id = response.notification.request.content.userInfo["sessionId"] as? String
-        Task { @MainActor in
-            if let id, !id.isEmpty { self.openRequest = id }
-            self.refresh()
+        let content = response.notification.request.content
+        let id = content.userInfo["sessionId"] as? String
+        let button = response.actionIdentifier
+        guard button != UNNotificationDefaultActionIdentifier, button != UNNotificationDismissActionIdentifier else {
+            Task { @MainActor in
+                if let id, !id.isEmpty { self.openRequest = id }
+                self.refresh()
+            }
+            completionHandler()
+            return
         }
-        completionHandler()
+        guard let id, !id.isEmpty else { completionHandler(); return }
+        let title = content.title
+        let requestId = content.userInfo["requestId"] as? String
+        let question = content.userInfo["question"] as? String
+        let text = (response as? UNTextInputNotificationResponse)?.userText
+        Task { @MainActor in
+            await self.notificationAction(button, session: id, title: title, requestId: requestId,
+                                          question: question, text: text)
+            completionHandler()
+        }
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,

@@ -436,7 +436,7 @@ func buildRouter(monitor: SessionManager, broadcaster: WSBroadcaster, sessionSto
                 return Response(status: .notFound, body: .init(byteBuffer: .init(string: "{\"error\":\"not found\"}")))
             }
         }
-        struct AnswerBody: Decodable { let answers: [String: String] }
+        struct AnswerBody: Decodable { let answers: [String: String]; let requestId: String? }
         let body = try await request.body.collect(upTo: 1_048_576)
         guard let parsed = try? JSONDecoder().decode(AnswerBody.self, from: body) else {
             return Response(status: .badRequest, headers: [.contentType: "application/json"],
@@ -445,8 +445,9 @@ func buildRouter(monitor: SessionManager, broadcaster: WSBroadcaster, sessionSto
         guard !id.hasPrefix("k8s-"), await capturedMonitor.getSession(id: id) != nil else {
             return Response(status: .notFound, body: .init(byteBuffer: .init(string: "{\"error\":\"not found\"}")))
         }
-        let (status, json): (HTTPResponse.Status, String) = switch await capturedMonitor.answerQuestion(id: id, answers: parsed.answers) {
+        let (status, json): (HTTPResponse.Status, String) = switch await capturedMonitor.answerQuestion(id: id, answers: parsed.answers, requestId: parsed.requestId) {
         case .answered: (.ok, "{\"status\":\"answered\"}")
+        case .stale: (.conflict, PendingRequestBody.staleJSON)
         case .noPendingQuestion: (.conflict, "{\"error\":\"no question is pending\"}")
         case .missingAnswer: (.badRequest, "{\"error\":\"every question needs an answer\"}")
         case .failed: (.internalServerError, "{\"status\":\"failed\"}")
@@ -474,7 +475,16 @@ func buildRouter(monitor: SessionManager, broadcaster: WSBroadcaster, sessionSto
             guard await capturedMonitor.getSession(id: id) != nil else {
                 return Response(status: .notFound, body: .init(byteBuffer: .init(string: "{\"error\":\"not found\"}")))
             }
-            sent = await capturedMonitor.approve(id: id)
+            // docs/spec-notifications.md → Stale requests
+            if let rid = await PendingRequestBody.requestId(request) {
+                switch await capturedMonitor.approve(id: id, requestId: rid) {
+                case .stale: return PendingRequestBody.staleResponse
+                case .done: sent = true
+                case .failed: sent = false
+                }
+            } else {
+                sent = await capturedMonitor.approve(id: id)
+            }
         }
         let result = sent ? "{\"status\":\"approved\"}" : "{\"status\":\"failed\"}"
         return Response(
@@ -503,7 +513,16 @@ func buildRouter(monitor: SessionManager, broadcaster: WSBroadcaster, sessionSto
             guard await capturedMonitor.getSession(id: id) != nil else {
                 return Response(status: .notFound, body: .init(byteBuffer: .init(string: "{\"error\":\"not found\"}")))
             }
-            sent = await capturedMonitor.cancel(id: id)
+            // With a request id: deny that request only, never interrupt (docs/spec-notifications.md → Stale requests)
+            if let rid = await PendingRequestBody.requestId(request) {
+                switch await capturedMonitor.cancel(id: id, requestId: rid) {
+                case .stale: return PendingRequestBody.staleResponse
+                case .done: sent = true
+                case .failed: sent = false
+                }
+            } else {
+                sent = await capturedMonitor.cancel(id: id)
+            }
         }
         let result = sent ? "{\"status\":\"cancelled\"}" : "{\"status\":\"failed\"}"
         return Response(
@@ -764,7 +783,13 @@ func buildRouter(monitor: SessionManager, broadcaster: WSBroadcaster, sessionSto
         }
         let body = try await request.body.collect(upTo: 65_536)
         let req = try JSONDecoder().decode(PushRequest.self, from: body)
-        await push.notify(title: req.title, body: req.body, sessionId: req.sessionId ?? "", userId: userId)
+        // A session on this server gets `notified` and the Reply · Mark read buttons (docs/spec-notifications.md → Pushes)
+        let sid = req.sessionId ?? ""
+        var onThisServer = false
+        if !sid.isEmpty { onThisServer = await capturedMonitor.notifyOps(id: sid, title: req.title, body: req.body) }
+        if !onThisServer {
+            await push.notify(title: req.title, body: req.body, sessionId: sid, userId: userId, kind: .ops)
+        }
         return Response(status: .ok, headers: [.contentType: "application/json"],
                         body: .init(byteBuffer: .init(string: "{\"status\":\"sent\"}")))
     }
@@ -774,7 +799,7 @@ func buildRouter(monitor: SessionManager, broadcaster: WSBroadcaster, sessionSto
         guard let push, await push.isConfigured else {
             return Response(status: .serviceUnavailable, body: .init(byteBuffer: .init(string: "{\"error\":\"push not configured\"}")))
         }
-        await push.notify(title: "MClaude", body: "Test notification from mclaude-server", sessionId: "", userId: nil)
+        await push.notify(title: "MClaude", body: "Test notification from mclaude-server", sessionId: "", userId: nil, kind: .test)
         return Response(status: .ok, headers: [.contentType: "application/json"],
                         body: .init(byteBuffer: .init(string: "{\"status\":\"sent\"}")))
     }
@@ -1433,4 +1458,21 @@ func buildRouter(monitor: SessionManager, broadcaster: WSBroadcaster, sessionSto
     }
 
     return router
+}
+
+/// The optional `{"requestId"}` body of approve / cancel (docs/spec-notifications.md → Stale requests).
+enum PendingRequestBody {
+    static let staleJSON = "{\"error\":\"request no longer pending\"}"
+    static var staleResponse: Response {
+        Response(status: .conflict, headers: [.contentType: "application/json"],
+                 body: .init(byteBuffer: .init(string: staleJSON)))
+    }
+
+    private struct Body: Decodable { let requestId: String? }
+
+    static func requestId(_ request: Request) async -> String? {
+        guard let body = try? await request.body.collect(upTo: 65_536), body.readableBytes > 0,
+              let rid = (try? JSONDecoder().decode(Body.self, from: body))?.requestId, !rid.isEmpty else { return nil }
+        return rid
+    }
 }

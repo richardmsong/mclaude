@@ -35,6 +35,7 @@ targets:
         NSCameraUsageDescription: "MClaude uses the camera to take photos you attach to Claude Code sessions."
         UIBackgroundModes:
           - fetch
+          - remote-notification   # silent "clear" pushes (docs/spec-notifications.md → Clearing notifications)
         BGTaskSchedulerPermittedIdentifiers:
           - com.rsong.mclaude.app.refresh
         NSAppTransportSecurity:
