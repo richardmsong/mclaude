@@ -45,6 +45,14 @@ final class PushNotificationTests: XCTestCase {
                        "Anything else?")
     }
 
+    func testShortRepliesNeedNoSummary() {
+        XCTAssertEqual(PushContent.finishedBodyWithoutSummary(reply: "**Done.** Tests `pass`.", durationMs: 4_000),
+                       "Done. Tests pass.")
+        XCTAssertEqual(PushContent.finishedBodyWithoutSummary(reply: "", durationMs: 42_000), "Finished after 42 s")
+        XCTAssertEqual(PushContent.finishedBodyWithoutSummary(reply: "  ", durationMs: 190_000), "Finished after 3 min")
+        XCTAssertNil(PushContent.finishedBodyWithoutSummary(reply: String(repeating: "word ", count: 40), durationMs: 1_000))
+    }
+
     func testModelBodyIsCleanedAndCut() {
         XCTAssertEqual(PushContent.cleanModelBody("\n  \"**Fixed** the `desync`; build 162 is up.\n  Next: test it on device.\"\n"),
                        "Fixed the desync; build 162 is up. Next: test it on device.")

@@ -583,18 +583,18 @@ actor SessionManager {
 
     func getSession(id: String) -> ClaudeSession? { sessions[id].map(snapshot) }
 
-    /// A turn that ran past the threshold (default 5 min) ended: push a summary of its last reply.
-    /// Interrupted turns are skipped (the user is clearly already looking).
-    private func notifyIfLongTurn(_ live: LiveSession, result: [String: Any]) {
-        guard let push, let ms = result["duration_ms"] as? Int,
-              result["subtype"] as? String != "error_during_execution" else { return }
-        let reply = live.lastAssistantText
+    /// A turn ended: push its last reply, as is when it fits, else summarized. Interrupted turns
+    /// are skipped (the user is clearly already looking); so is a session read by then (deliver).
+    private func notifyTurnFinished(_ live: LiveSession, result: [String: Any]) {
+        guard push != nil, result["subtype"] as? String != "error_during_execution" else { return }
         let id = live.record.id, path = claudePath, token = live.record.oauthToken
-        let minutes = ms / 60_000
+        let reply = live.lastAssistantText
+        if let body = PushContent.finishedBodyWithoutSummary(reply: reply, durationMs: result["duration_ms"] as? Int ?? 0) {
+            deliver(id: id, kind: .finished, body: body, category: PushContent.Category.reply)
+            return
+        }
         Task {
-            guard ms >= (await push.minTurnSeconds) * 1000 else { return }
-            let body = reply.isEmpty ? "Finished after \(minutes) min"
-                : await PushSummarizer.body(for: reply, kind: .finished, claudePath: path, oauthToken: token)
+            let body = await PushSummarizer.body(for: reply, kind: .finished, claudePath: path, oauthToken: token)
             await self.deliver(id: id, kind: .finished, body: body, category: PushContent.Category.reply)
         }
     }
@@ -1781,7 +1781,7 @@ actor SessionManager {
         case "result":
             // Turn finished (success, error, or interrupted). The app reads system events with
             // durationMs as "turn ended", exactly what the JSONL turn_duration entries gave it.
-            // A peer turn is quiet: no unread, no long-turn push.
+            // A peer turn is quiet: no unread, no "finished" push.
             let peerTurn = live.peerTurn != nil
             live.peerTurn = nil
             if !peerTurn { live.record.unreadPending = true }
@@ -1814,7 +1814,7 @@ actor SessionManager {
             append(event, to: live)
             if json["subtype"] as? String == "error_during_execution" { addTranscript(live, "⏹ Interrupted.") }
             if live.pending == nil { setStatus(live, .idle) }
-            if !peerTurn { notifyIfLongTurn(live, result: json) }
+            if !peerTurn { notifyTurnFinished(live, result: json) }
             requestRecap(live)
             // Delivered during this turn and still not read: Claude may never echo it
             expireDelivered(live, ids: Set(live.delivered.ids), after: DeliveredQueue.turnEndGrace, reason: "turn_end")
