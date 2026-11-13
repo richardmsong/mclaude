@@ -8,7 +8,7 @@ How mclaude-server tells you a session needs you or finished, and how you act on
 |---|---|
 | Goal | Act from the notification, on the iPhone and the watch (2026-11-13). |
 | Noise | A notification goes away once you've read it anywhere (2026-11-13). |
-| Body length | Bodies are written to fit the banner: a Haiku-written line of at most 100 characters (2026-11-13). |
+| Body length | Bodies are written to fit the banner: one or two Haiku-written sentences, at most 180 characters, about what a collapsed iPhone banner shows (2026-11-13; raised from 100: "180 is good"). |
 | Tool permissions | The body shows the real command, never a summary: you decide on what will actually run (2026-11-13). |
 | Plans | Approve from the notification only when the whole plan fits: at most 300 characters of plain text. Longer plans open the app (2026-11-13). |
 | Read aloud | Use the system's Announce Notifications on AirPods; no read-aloud feature in the app for now (2026-11-13). |
@@ -35,10 +35,10 @@ The server sends Apple push notifications to every registered device (the app re
 
 ### Bodies
 
-`finished` bodies, long plans, and questions over 100 characters are rewritten by a one-shot call to the Haiku model, run outside the session like session titles and recaps. It's a separate call from the recap, so a push never waits for a recap. A call takes about 8–12 seconds, so these pushes arrive that much later than the event.
+`finished` bodies, long plans, and questions over 180 characters are rewritten by a one-shot call to the Haiku model, run outside the session like session titles and recaps. It's a separate call from the recap, so a push never waits for a recap. A call takes about 8–12 seconds, so these pushes arrive that much later than the event.
 
 - **Input:** what the push is about (the turn's last reply, the question, or the plan), up to 6,000 characters (a longer text keeps its first and last 3,000 characters).
-- **Output:** one plain line of at most 100 characters saying what happened or what's being asked, in the session's own terms, no preamble, no quotes, no markdown. A longer reply is cut at a word boundary with `…`.
+- **Output:** one or two short sentences, at most 180 characters together: what happened or what's being asked, and what's next when the text says so, in the session's own terms. No preamble, no quotes, no markdown. Line breaks in the reply become spaces; a longer reply is cut at a word boundary with `…`.
 - **Fallback:** if the call fails, returns nothing, or takes more than 25 seconds, the body is the input with markdown markers removed and whitespace collapsed, cut at 220 characters with `…`.
 - Option labels, tool commands, Blocked and Ops bodies are never rewritten.
 
