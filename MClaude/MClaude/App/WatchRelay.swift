@@ -38,6 +38,7 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
             handleHistory(type!, message, replyHandler: replyHandler); return
         }
         if type == WatchSnapshot.requestProjects { handleProjects(replyHandler: replyHandler); return }
+        if type == WatchSnapshot.requestImage { handleImage(message, replyHandler: replyHandler); return }
         if type == WatchSnapshot.requestTalkChunk || type == WatchSnapshot.requestTalkSend
             || type == WatchSnapshot.requestTalkCancel {
             handleTalk(type!, message, replyHandler: replyHandler); return
@@ -316,6 +317,44 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
                 replyHandler(["tools": (try? encoder.encode(tools)) ?? Data("[]".utf8)])
             }
         }
+    }
+
+    // MARK: - Image (docs/plan-watch-app.md → Relay → Image)
+
+    private func handleImage(_ message: [String: Any], replyHandler: @escaping ([String: Any]) -> Void) {
+        guard let client = client() else { replyHandler(["error": WatchSnapshot.Failure.signedOut.rawValue]); return }
+        guard let path = message["path"] as? String, path.hasPrefix("/tmp/mclaude-screenshots/"),
+              !path.contains("..") else { replyHandler(["error": "server"]); return }
+        let task = UIApplication.shared.beginBackgroundTask(withName: "watch-image")
+        Task {
+            defer { if task != .invalid { UIApplication.shared.endBackgroundTask(task) } }
+            guard let data = try? await client.fetchImage(path: path), let jpeg = Self.watchJPEG(data) else {
+                replyHandler(["error": "server"]); return
+            }
+            replyHandler(["image": jpeg])
+        }
+    }
+
+    /// The image as a JPEG for the watch: longer side ≤ 640 px at quality 0.7, then 0.5, then
+    /// 480 px at 0.5; nil if it's not an image or still over 60,000 bytes.
+    static func watchJPEG(_ data: Data) -> Data? {
+        guard let image = UIImage(data: data), image.size.width > 0, image.size.height > 0 else { return nil }
+        let pixels = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
+        func render(_ edge: CGFloat, _ quality: CGFloat) -> Data? {
+            let factor = min(1, edge / max(pixels.width, pixels.height))
+            let target = CGSize(width: max(1, (pixels.width * factor).rounded()), height: max(1, (pixels.height * factor).rounded()))
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            format.opaque = true
+            let scaled = UIGraphicsImageRenderer(size: target, format: format).image { _ in
+                image.draw(in: CGRect(origin: .zero, size: target))
+            }
+            return scaled.jpegData(compressionQuality: quality)
+        }
+        for (edge, quality) in [(640.0, 0.7), (640.0, 0.5), (480.0, 0.5)] as [(CGFloat, CGFloat)] {
+            if let jpeg = render(edge, quality), jpeg.count <= 60_000 { return jpeg }
+        }
+        return nil
     }
 
     /// Run a watch action against the server (docs/plan-watch-app.md → Relay → Action).

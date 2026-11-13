@@ -36,7 +36,32 @@ public struct LiveTurn: Codable, Sendable, Equatable {
         public let text: String
         /// nil for your own message; the other session's name for a peer message.
         public let from: String?
-        public init(text: String, from: String?) { self.text = text; self.from = from }
+        /// Attached photos and video posters (server paths), absent when none.
+        public let images: [String]?
+        public init(text: String, from: String?, images: [String]? = nil) {
+            self.text = text; self.from = from; self.images = images
+        }
+
+        /// What was typed, with uploaded file paths and video notes removed.
+        public static func typedText(of message: String) -> String {
+            message.replacingOccurrences(of: #"\[video:[^\]]*\]"#, with: " ", options: .regularExpression)
+                .split(whereSeparator: { $0 == " " || $0 == "\n" })
+                .filter { !($0.hasPrefix("/tmp/mclaude-screenshots/") || $0.hasPrefix("/tmp/mclaude-files/")) }
+                .joined(separator: " ")
+        }
+
+        /// Photo paths and video posters (`video-1.mov` → `video-1-poster.jpg`) attached to a message.
+        public static func attachedImages(of message: String) -> [String] {
+            message.replacingOccurrences(of: #"\[video:[^\]]*\]"#, with: " ", options: .regularExpression)
+                .split(whereSeparator: { $0 == " " || $0 == "\n" }).compactMap { word -> String? in
+                    let path = String(word)
+                    guard path.hasPrefix("/tmp/mclaude-screenshots/") else { return nil }
+                    let ext = (path as NSString).pathExtension.lowercased()
+                    if ["png", "jpg", "jpeg", "gif", "webp"].contains(ext) { return path }
+                    if ["mov", "mp4"].contains(ext) { return (path as NSString).deletingPathExtension + "-poster.jpg" }
+                    return nil
+                }
+        }
     }
 
     public var turn: Int
@@ -193,8 +218,11 @@ public struct HistoryTurn: Codable, Sendable, Equatable {
         public let input: String?
         public let output: String?
         public let isError: Bool
-        public init(id: String, name: String, input: String?, output: String?, isError: Bool) {
+        /// Images in the result (server paths), absent when none.
+        public let images: [String]?
+        public init(id: String, name: String, input: String?, output: String?, isError: Bool, images: [String]? = nil) {
             self.id = id; self.name = name; self.input = input; self.output = output; self.isError = isError
+            self.images = images
         }
     }
 
@@ -241,7 +269,8 @@ public struct HistoryTurn: Codable, Sendable, Equatable {
         let text = (e.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !text.hasPrefix("<"), !text.hasPrefix("The previous turn was interrupted"),
               !text.hasPrefix("Caveat:"), !text.hasPrefix("[Request interrupted") else { return nil }
-        return LiveTurn.Prompt(text: text, from: nil)
+        let images = LiveTurn.Prompt.attachedImages(of: text)
+        return LiveTurn.Prompt(text: LiveTurn.Prompt.typedText(of: text), from: nil, images: images.isEmpty ? nil : images)
     }
 
     /// Thinking keeps its last 4,000 characters, text its first 8,000; over 60,000 in all, the
@@ -289,7 +318,8 @@ public struct HistoryTurn: Codable, Sendable, Equatable {
             guard let u = uses[id] else { return nil }
             let input = ranText(u.fullInput) ?? u.fullInput ?? (u.inputSummary.isEmpty ? nil : u.inputSummary)
             return ToolDetail(id: id, name: u.name, input: input.map { cap($0, 1500) },
-                              output: results[id].map { cap($0.content, 3000) }, isError: results[id]?.isError ?? false)
+                              output: results[id].map { cap($0.content, 3000) }, isError: results[id]?.isError ?? false,
+                              images: results[id]?.images.flatMap { $0.isEmpty ? nil : $0 })
         }
     }
 
