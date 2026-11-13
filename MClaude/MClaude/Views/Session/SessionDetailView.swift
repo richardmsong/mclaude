@@ -9,6 +9,8 @@ struct SessionDetailView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.scenePhase) private var scenePhase
     @State private var viewModel = SessionDetailViewModel()
+    /// Debug (Ops F-44): a stand-in for the keyboard, space under the composer.
+    @State private var debugKeyboardPad: CGFloat = 0
     @State private var showStructured = true
     @State private var planExpanded = false
     @State private var planContent: String?
@@ -161,7 +163,40 @@ struct SessionDetailView: View {
                 onHistoryBack: { viewModel.historyBack() },
                 onHistoryForward: { viewModel.historyForward() }
             ) }
+            #if DEBUG
+            Color.clear.frame(height: debugKeyboardPad)
+            #endif
         }
+        #if DEBUG
+        // Simulator check (Ops F-44): `-MClaudeResizeLoop YES` opens and closes a 313pt space under
+        // the composer 6 times (the keyboard's effect on the transcript's frame; the simulator shows
+        // no software keyboard) and prints whether the transcript is still at its newest end.
+        .task {
+            guard UserDefaults.standard.bool(forKey: "MClaudeResizeLoop") else { return }
+            try? await Task.sleep(for: .seconds(10))
+            @MainActor func report(_ label: String) {
+                guard let sv = TranscriptProbe.transcriptScrollView(viewportWidth: nil) else { return }
+                let atNewest = sv.contentOffset.y <= -sv.adjustedContentInset.top + 10
+                FileHandle.standardError.write(Data("RESIZE \(label) offset=\(Int(sv.contentOffset.y)) content=\(Int(sv.contentSize.height)) at_newest=\(atNewest)\n".utf8))
+            }
+            if UserDefaults.standard.bool(forKey: "MClaudeJumpOffset") {
+                // A jump away from the newest end with no user scroll (F-44's 0 -> 607): the hold
+                // should bring it back
+                for i in 0..<4 {
+                    TranscriptProbe.transcriptScrollView(viewportWidth: nil)?.setContentOffset(CGPoint(x: 0, y: 607), animated: false)
+                    try? await Task.sleep(for: .milliseconds(80)); report("jumped#\(i)")
+                    try? await Task.sleep(for: .seconds(1.5)); report("after#\(i)")
+                }
+                return
+            }
+            for i in 0..<6 {
+                withAnimation(.easeOut(duration: 0.25)) { debugKeyboardPad = 313 }
+                try? await Task.sleep(for: .seconds(1.5)); report("open#\(i)")
+                withAnimation(.easeOut(duration: 0.25)) { debugKeyboardPad = 0 }
+                try? await Task.sleep(for: .seconds(1.5)); report("close#\(i)")
+            }
+        }
+        #endif
         .background(Theme.bgPage)
         .navigationTitle(session?.displayName ?? "Session \(sessionId)")
         .navigationBarTitleDisplayMode(.inline)

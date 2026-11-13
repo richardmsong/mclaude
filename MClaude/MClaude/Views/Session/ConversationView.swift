@@ -409,6 +409,23 @@ struct ConversationView: View {
         }
     }
 
+    /// The newest end came on or went off screen.
+    private func newestEnd(visible: Bool, _ proxy: ScrollViewProxy) {
+        guard visible != sentinelVisible else { return }
+        sentinelVisible = visible
+        TranscriptProbe.shared.bottomSentinel(visible)   // telemetry
+        if visible {
+            isNearBottom = true
+            jumpWatch.awayOnPurpose = false
+        } else if !Self.tracksScrollPhase || userScrolling {
+            // New content pushing the newest end off screen must not stop following; only a
+            // user scroll does (scroll phase, iOS 18+).
+            isNearBottom = false
+        } else {
+            watchLeftBottom(proxy)   // still following, newest end gone: get it back
+        }
+    }
+
     /// Following, the user isn't scrolling, and the bottom sentinel went off screen: scroll back to
     /// the bottom (docs/design-claude-uplift.md → Following, Holding the bottom). Ops F-32: after a
     /// resume and a reload that didn't change the event count, rows settled to new heights, nothing
@@ -563,24 +580,18 @@ struct ConversationView: View {
                 // the revisions land in the far, old end and the newest row doesn't move.
                 LazyVStack(alignment: .leading, spacing: 2) {
                     // The newest end. Visibility from geometry, not onAppear/onDisappear (Ops F-15).
+                    // The newest end: a scroll target. Whether it's on screen comes from the scroll
+                    // geometry on iOS 18+ (below): inside the lazy stack this view is dropped once
+                    // off screen, and a jump can drop it without a last "off screen" report (Ops
+                    // F-44: the offset went 0 -> 607 and the state stayed "at the newest end").
                     Color.clear.frame(height: 1).id("bottom")
                         .onGeometryChange(for: Bool.self) { proxy in
                             guard let visible = proxy.bounds(of: .scrollView) else { return false }
                             return CGRect(origin: .zero, size: proxy.size).intersects(visible)
                         } action: { visible in
-                            sentinelVisible = visible
-                            TranscriptProbe.shared.bottomSentinel(visible)   // telemetry
-                            if visible {
-                                isNearBottom = true
-                                jumpWatch.awayOnPurpose = false
-                            } else if !Self.tracksScrollPhase || userScrolling {
-                                // New content pushing the newest end off screen must not stop
-                                // following; only a user scroll does (scroll phase, iOS 18+).
-                                isNearBottom = false
-                            } else {
-                                watchLeftBottom(proxy)   // still following, newest end gone: get it back
-                            }
+                            if !Self.tracksScrollPhase { newestEnd(visible: visible, proxy) }   // iOS 17
                         }
+                        .onDisappear { if !Self.tracksScrollPhase { newestEnd(visible: false, proxy) } }
                     ForEach(items.reversed(), id: \.id) { item in
                         timelineRow(item, liveGroupId: liveIds.last)
                             .padding(.horizontal, 16)
@@ -616,6 +627,7 @@ struct ConversationView: View {
             // Leading anchors in every scrollTo: a centred anchor splits any excess content width,
             // shifting the whole column left by its padding (the "left-adjusted" glitch). In the
             // flipped list, "bottomLeading" is the visual top and "topLeading" the visual bottom.
+            .modifier(NewestEndTracking(following: isNearBottom) { newestEnd(visible: $0, proxy) })
             .flippedTranscript()
             .transcriptViewportProbe(sessionId: sessionId, eventCount: events.count)   // telemetry
             .background(Theme.bgPage)
@@ -2673,6 +2685,29 @@ extension ConversationView {
     static var tracksScrollPhase: Bool {
         if #available(iOS 18.0, *) { return true }
         return false
+    }
+}
+
+/// iOS 18+: whether the newest end (offset 0 of the flipped list) is on screen, from the scroll
+/// geometry, which reports every offset change (Ops F-44). While following, size changes keep
+/// the newest end in place: on build 163 the keyboard closing grew the list's frame, more rows
+/// were built, and SwiftUI kept an older row still instead, moving the offset 0 -> 607.
+private struct NewestEndTracking: ViewModifier {
+    let following: Bool
+    let changed: (Bool) -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content
+                .onScrollGeometryChange(for: Bool.self) { g in
+                    g.visibleRect.minY <= 10   // the newest end sits below the 8pt top padding
+                } action: { _, atNewest in
+                    changed(atNewest)
+                }
+                .defaultScrollAnchor(following ? .topLeading : nil, for: .sizeChanges)
+        } else {
+            content
+        }
     }
 }
 
