@@ -4,7 +4,8 @@ import UIKit
 ///
 /// Each send opens a 1 s observation window, its own trace. It records the UIKit text view's real
 /// state at the send, every write to either copy of the text (the app's model and the text view),
-/// and checks at 0.1, 0.5 and 1.0 s that the two agree. On a mismatch it reports a
+/// and checks at 0.1, 0.5 and 1.0 s that the two agree (a check that lands while a keystroke is
+/// still on its way into the model waits 250 ms, up to 3 times). On a mismatch it reports a
 /// `composer_desync` rule break with the whole timeline and a screenshot. It only observes: it
 /// never changes the text field.
 @MainActor
@@ -27,6 +28,12 @@ final class ComposerProbe {
         var screenshotRequested = false
         var observer: NSObjectProtocol?
         var displayLink: CADisplayLink?
+        /// When the keyboard and the model last wrote (ms into the window), checks deferred while
+        /// a keystroke is still on its way into the model, and whether the 1 s check has run.
+        var lastKeyboardMs: Int?
+        var lastModelMs: Int?
+        var pendingRechecks = 0
+        var pastLastCheck = false
 
         init(span: Telemetry.Span, message: String, modelText: String) {
             self.span = span
@@ -93,7 +100,10 @@ final class ComposerProbe {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak w] in
                 guard let self, let w, self.window === w else { return }
                 self.check(at: delay)
-                if delay == 1.0 { self.finish() }
+                if delay == 1.0 {
+                    w.pastLastCheck = true
+                    if w.pendingRechecks == 0 { self.finish() }
+                }
             }
         }
     }
@@ -125,6 +135,7 @@ final class ComposerProbe {
             w.intended.remove(at: i)
         }
         w.modelText = new
+        w.lastModelMs = w.elapsedMs
         w.timeline.append(["t": w.elapsedMs, "kind": "model_write", "source": source,
                            "from": old, "to": new, "to_length": new.count, "equals_sent": new == w.message])
     }
@@ -136,6 +147,7 @@ final class ComposerProbe {
         let text = tv.text ?? ""
         w.lastViewText = text
         w.lastViewMarked = tv.markedTextRange != nil
+        w.lastKeyboardMs = w.elapsedMs
         w.timeline.append(["t": w.elapsedMs, "kind": "view_write", "source": "keyboard",
                            "to": text, "to_length": text.count, "equals_sent": text == w.message,
                            "marked": tv.markedTextRange != nil])
@@ -160,7 +172,7 @@ final class ComposerProbe {
         }
     }
 
-    private func check(at delay: Double) {
+    private func check(at delay: Double, deferrals: Int = 0) {
         guard let w = window else { return }
         sampleView()
         let viewText = w.textView?.text
@@ -169,6 +181,21 @@ final class ComposerProbe {
                            "model_text": w.modelText, "view_text": viewText ?? "<no view>",
                            "marked": w.textView?.markedTextRange != nil])
         guard !inSync else { return }
+        // A keystroke still on its way into the model: SwiftUI takes up to ~90 ms to carry the
+        // text view's change into the binding. Ops F-42: typing resumed 0.51 s after a send, the
+        // 0.5 s check landed 35 ms after the keystroke and 52 ms before the model caught up, and
+        // it was reported as a desync. Check again in 250 ms, up to 3 times.
+        if let k = w.lastKeyboardMs, w.elapsedMs - k < 250, (w.lastModelMs ?? -1) < k, deferrals < 3 {
+            w.timeline.append(["t": w.elapsedMs, "kind": "check_deferred", "at": delay, "reason": "typing"])
+            w.pendingRechecks += 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self, weak w] in
+                guard let self, let w, self.window === w else { return }
+                w.pendingRechecks -= 1
+                self.check(at: delay, deferrals: deferrals + 1)
+                if w.pastLastCheck, w.pendingRechecks == 0 { self.finish() }
+            }
+            return
+        }
         w.mismatchAt.append(delay)
         if !w.screenshotRequested, Date().timeIntervalSince(lastDesyncReport) > 60 {
             w.screenshotRequested = true
