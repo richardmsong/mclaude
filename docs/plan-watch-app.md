@@ -102,7 +102,7 @@ A **talk** is one recording from the watch's Talk screen, identified by a talk i
 
 ### "Needs you" push
 
-When a session starts waiting on a question, a plan approval or a tool permission, the server sends a push to the registered devices: title = the session name, body = the question text (first question), "Approve the plan?", or "Allow <tool>?". The payload carries `sessionId`, like the long-turn push. One push per pending request. The existing long-turn push is unchanged. An auto-mode block sends a separate "Blocked: …" push (docs/design-claude-uplift.md → Permissions (auto mode)); it doesn't make the session wait, so it isn't a "needs you" push. On the iPhone, the banner is suppressed when that session is on screen (existing rule). The push mirrors to the watch.
+When a session starts waiting on a question, a plan approval or a tool permission, the server sends a push (docs/spec-notifications.md → Pushes). It mirrors to the watch, where its buttons work too.
 
 ## iPhone app
 
@@ -110,7 +110,7 @@ When a session starts waiting on a question, a plan approval or a tool permissio
 
 Read state is kept on the server and shared by every device (docs/design-claude-uplift.md → Session order, read state and background work). The server's `unread` flag is the only source; the iPhone app keeps no seen times of its own.
 
-- The iPhone app marks a session read (`POST /sessions/:id/read`) when its screen is shown with the app in the foreground, and when a sessions update says the session on screen is unread while the app is in the foreground.
+- The iPhone app marks a session read (`POST /sessions/:id/read`) when its screen is shown with the app in the foreground, and when a sessions update says the session on screen is unread or notified (docs/spec-notifications.md → Clearing notifications) while the app is in the foreground.
 - Opening a session's screen on the watch, and any watch action on a session, marks it read too (the watch asks the iPhone app, which calls the server).
 - A session is **unread** when the server says so: a turn that wasn't started by a peer message finished, and the session is now idle with no background work running.
 
@@ -129,6 +129,8 @@ The watch sends requests; the iPhone app (woken in the background if needed) han
   - `"stop"` → `POST /sessions/:id/cancel` (interrupts the running turn; the turn ends and anything queued is delivered, as usual).
   - `"sendNow"` → `POST /sessions/:id/queue/flush` (interrupts Claude's current step so it reads the queue now, like the phone's Send now).
   - An action also marks the session read.
+  - `"answer"`, `"approve"` and `"deny"` may carry `"requestId"` (from a notification button); it's passed to the server call. When the server answers 409 (the request is no longer pending), the reply is `{"ok": false, "error": "stale"}` (docs/spec-notifications.md → Stale requests).
+- **Queued notification button** (`transferUserInfo`, used when the watch handles a notification button and the iPhone isn't reachable): the same `action` or `markRead` message plus `"title"` (the notification's title) and `"button"` (the button id). The iPhone app runs it when it arrives; nothing is replied, so the iPhone app posts the failure notification itself (docs/spec-notifications.md → What a button does).
 - **Projects** (`{"type":"projects"}`): calls `GET /projects` and replies `{"projects": [{"name", "path", "lastUsed"}]}`, most recently used first (projects with no `lastUsed` last, then by name), at most 15. `lastUsed` is seconds since 1970, or absent when unknown. Replies `{"error":"signedOut"}` when not signed in and `{"error":"server"}` when the request fails.
 - **Create** (`{"type":"create","cwd":"/Users/…/proj"}`): calls `POST /sessions` with that `cwd` and replies `{"id":"s85"}` plus a fresh snapshot that includes the new session, or `{"error":"server"}` (with a snapshot) when it fails or the server returns no id.
 - **Live** (`{"type":"live","id":"s12"}`): replies `{"live": <GET /sessions/:id/live, as JSON data>}` (or `{"error":"server"}`), and subscribes the watch to that session for 10 seconds from this request. While subscribed, the iPhone app keeps its own WebSocket to the server open and forwards each `live` frame for that session to the watch the moment it arrives, as `{"type":"liveFrame","frame":<the frame's data>}`. The watch repeats the request every 3 seconds while a session's screen is open, which renews the subscription; when it lapses, the iPhone app closes that WebSocket.
@@ -331,7 +333,7 @@ Images load only when they're on screen (`image` request, one per image), and th
 
 ### Notifications
 
-Tapping a MClaude notification on the watch opens the app on that session's screen.
+Tapping a MClaude notification on the watch opens the app on that session's screen. A notification's buttons (Allow, Reply, …) are handled by the watch app when the tap reaches it: it sends the matching relay action to the iPhone app (docs/spec-notifications.md → Acting from a notification).
 
 ### Refreshing
 

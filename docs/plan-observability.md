@@ -384,7 +384,7 @@ Endpoints on obs-api, for the Ops session.
 - `GET /api/findings?status=<s>` lists findings, newest first.
 - `GET /api/findings/<id>` returns one finding with its trace IDs and time range.
 - `POST /api/findings/<id>` updates a finding. Body: `{"status", "summary", "root_cause", "code_pointer", "reasoning", "reproduction", "proposed_fix", "question"}`, any subset. It needs the header `X-Ops-Token`, holding the contents of `~/.mclaude/obs/ops-token` (random, mode 600, mounted into the container). Without the token it returns 403.
-- **Push:** when a finding's status changes to `root_cause`, `fix_proposed` or `needs_you`, obs-api calls the live server's new owner-only `POST /push/notify` with `{"title", "body", "sessionId"}`. The server sends it with its existing APNs sender, and tapping it opens the Ops session. Title: "Ops · F-12 composer_desync". Body: the summary or the question.
+- **Push:** when a finding's status changes to `root_cause`, `fix_proposed` or `needs_you`, obs-api calls the live server's new owner-only `POST /push/notify` with `{"title", "body", "sessionId"}`. The server sends it with its existing APNs sender, and tapping it opens the Ops session; its buttons are in docs/spec-notifications.md. Title: "Ops · F-12 composer_desync". Body: the summary or the question.
 
 ### How Ops investigates
 
