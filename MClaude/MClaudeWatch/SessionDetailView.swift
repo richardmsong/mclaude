@@ -26,6 +26,10 @@ struct SessionDetailView: View {
     @State private var pendingAfterTurn = 0
     /// Keep the newest line in view (scrolling up pauses it, watchOS 11+).
     @State private var following = true
+    /// The screen has been put on the latest message (or you scrolled first): no more automatic moves.
+    @State private var landed = false
+    /// The screen followed a live turn that hasn't been replaced by its whole version yet.
+    @State private var followedLive = false
     /// The Talk screen's recording, while it's open.
     @State private var talk: TalkModel?
 
@@ -73,7 +77,7 @@ struct SessionDetailView: View {
                         TurnView(sessionId: sessionId, turn: turn, pendingPrompt: turn == nil ? pendingPrompt : nil)
                     } else if let text = s.lastText {
                         // Nothing loaded yet: Claude's last message.
-                        WatchMarkdown(blocks: WatchMarkdown.parse(text))
+                        WatchMarkdown(blocks: WatchMarkdown.parse(text)).id("last")
                     }
                     queue(queued)
                     pending(s)
@@ -88,14 +92,34 @@ struct SessionDetailView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .modifier(FollowTracker(following: $following))
-            // Opens at the top, on the prompt; follows the newest line while Claude writes.
-            .onAppear { following = working }
-            .onChange(of: store.live[sessionId]?.turn) { _, _ in proxy.scrollTo("top", anchor: .top) }
+            .modifier(FollowTracker(following: $following, onInteract: { landed = true }))
+            // Opens on the latest message (its start at the top); follows the newest line while Claude writes.
+            .onAppear {
+                following = working
+                DispatchQueue.main.async { land(proxy, turn: turn, working: working) }
+            }
+            // Until it has landed (or you scroll), each thing that loads moves it to the latest message again.
+            .onChange(of: landingKey(turn)) { _, _ in
+                guard !landed else { return }
+                DispatchQueue.main.async { land(proxy, turn: shownTurn, working: working) }
+            }
+            // A new turn (not the first live reply after opening) starts at its prompt.
+            .onChange(of: store.live[sessionId]?.turn) { old, new in
+                if old != nil, new != old { landed = true; proxy.scrollTo("top", anchor: .top) }
+            }
             .onChange(of: pendingPrompt) { _, p in if p != nil { proxy.scrollTo("top", anchor: .top) } }
             // Follow the newest line only while Claude writes; a finished turn stays where you are.
             .onChange(of: store.liveRevision[sessionId] ?? 0) { _, _ in
-                if following, working { withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo("end", anchor: .bottom) } }
+                if following, working {
+                    followedLive = true
+                    withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo("end", anchor: .bottom) }
+                }
+            }
+            // The finished turn replaces the streamed one: keep its newest line in view if you were following.
+            .onChange(of: latestTurn?.id) { _, _ in
+                guard followedLive else { return }
+                followedLive = false
+                if following { DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
             }
         }
         .toolbar {
@@ -184,6 +208,26 @@ struct SessionDetailView: View {
         if let latestTurn { return latestTurn.asLiveTurn }
         if let live, live.turn > 0 { return live }
         return nil
+    }
+
+    /// Put the screen on the latest message: the newest line while Claude writes, otherwise the
+    /// start of Claude's last message (clamped to the bottom when it's short). It has landed once
+    /// the turn shown is the whole one from history, or a live one being followed.
+    private func land(_ proxy: ScrollViewProxy, turn: LiveTurn?, working: Bool) {
+        guard !landed else { return }
+        if working {
+            proxy.scrollTo("end", anchor: .bottom)
+        } else if let id = turn?.latestItemId {
+            proxy.scrollTo(id, anchor: .top)
+        } else if session?.lastText != nil, turn == nil, pendingPrompt == nil {
+            proxy.scrollTo("last", anchor: .top)
+        }
+        if working || latestTurn != nil { landed = true }
+    }
+
+    /// Changes whenever what the screen would land on changes.
+    private func landingKey(_ turn: LiveTurn?) -> String {
+        "\(latestTurn?.id ?? "-")|\(turn?.turn ?? -1)|\(turn?.latestItemId ?? -1)|\(turn?.active ?? false)"
     }
 
     /// Reload the whole newest turn whenever a turn ends or a new one is known.
@@ -417,6 +461,8 @@ struct SessionDetailView: View {
 /// newest line doesn't count. watchOS 10 always follows.
 private struct FollowTracker: ViewModifier {
     @Binding var following: Bool
+    /// Called when you scroll it yourself.
+    var onInteract: () -> Void = {}
 
     func body(content: Content) -> some View {
         if #available(watchOS 11.0, iOS 18.0, *) {
@@ -424,6 +470,7 @@ private struct FollowTracker: ViewModifier {
                 switch phase {
                 case .interacting, .decelerating:
                     following = false
+                    onInteract()
                 case .idle:
                     let g = context.geometry
                     if g.contentSize.height - (g.contentOffset.y + g.containerSize.height) < 100 { following = true }
