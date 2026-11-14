@@ -83,6 +83,14 @@ struct TurnView: View {
     }
 }
 
+extension LiveTurn {
+    /// Where a turn view opens: Claude's last message, else the turn's last item.
+    var latestItemId: Int? {
+        let items = feed
+        return (items.last { if case .text = $0 { true } else { false } } ?? items.last)?.id
+    }
+}
+
 /// The prompt that started a turn: a right-aligned bubble, in full.
 struct PromptBubble: View {
     let prompt: LiveTurn.Prompt

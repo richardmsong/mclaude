@@ -85,9 +85,16 @@ struct HistoryTurnView: View {
             case nil:
                 ProgressView()
             case .some(.turn(let t)):
-                ScrollView {
-                    TurnView(sessionId: sessionId, turn: t.asLiveTurn)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                // Opens on Claude's last message, like the session screen.
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        TurnView(sessionId: sessionId, turn: t.asLiveTurn)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .onAppear {
+                        guard let id = t.asLiveTurn.latestItemId else { return }
+                        DispatchQueue.main.async { proxy.scrollTo(id, anchor: .top) }
+                    }
                 }
             case .some(.none):
                 Text("This turn isn't in the history").font(.footnote).foregroundStyle(WatchTheme.textMuted)
