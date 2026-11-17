@@ -33,6 +33,7 @@ targets:
         NSSpeechRecognitionUsageDescription: "MClaude uses speech recognition to let you dictate input to Claude Code sessions."
         NSMicrophoneUsageDescription: "MClaude needs microphone access for voice input to Claude Code sessions."
         NSCameraUsageDescription: "MClaude uses the camera to take photos you attach to Claude Code sessions."
+        NSPhotoLibraryAddUsageDescription: "MClaude saves images you choose to your photo library."
         UIBackgroundModes:
           - fetch
           - remote-notification   # silent "clear" pushes (docs/spec-notifications.md → Clearing notifications)
