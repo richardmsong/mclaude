@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import AVKit
+import Photos
 
 /// Thumbnails for images in a tool result (e.g. Claude Read a screenshot). The server saves them
 /// under /tmp/mclaude-screenshots and returns paths; we fetch over the authenticated API.
@@ -279,6 +280,11 @@ struct RemoteImageView: View {
 private struct ImageViewer: View {
     let path: String
     @Environment(\.dismiss) private var dismiss
+    @Environment(AppState.self) private var appState
+    /// Long-press → Save to Photos / Save to Files (docs/design-claude-uplift.md → Photo viewer).
+    @State private var showSaveOptions = false
+    @State private var exportURL: ExportFile?
+    @State private var toast: String?
     @State private var imageSize: CGSize?
     /// Committed zoom and pan (screen point = content point × scale + offset, relative to centre).
     @State private var scale: CGFloat = 1
@@ -325,6 +331,15 @@ private struct ImageViewer: View {
                             }
                         }
                     }
+                    .simultaneousGesture(
+                        LongPressGesture(minimumDuration: 0.5, maximumDistance: 10).onEnded { _ in
+                            guard pinchStart == nil, dragOffset == .zero else { return }
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            showSaveOptions = true
+                        }
+                    )
+                    .accessibilityAction(named: "Save to Photos") { saveToPhotos() }
+                    .accessibilityAction(named: "Save to Files") { saveToFiles() }
                     .accessibilityZoomAction { action in
                         withAnimation(.snappy) {
                             scale = action.direction == .zoomIn ? min(Self.maxScale, scale + 1) : max(1, scale - 1)
@@ -345,8 +360,67 @@ private struct ImageViewer: View {
             .toolbar(dragProgress > 0.05 ? .hidden : .visible, for: .navigationBar)
             .navigationBarTitleDisplayMode(.inline)
             .accessibilityHint(scale > 1.01 ? "Double-tap to zoom out" : "Swipe to close")
+            .confirmationDialog("Save image", isPresented: $showSaveOptions, titleVisibility: .hidden) {
+                Button("Save to Photos") { saveToPhotos() }
+                Button("Save to Files") { saveToFiles() }
+                Button("Cancel", role: .cancel) {}
+            }
+            .sheet(item: $exportURL) { file in
+                FileExporter(url: file.url) { saved in
+                    exportURL = nil
+                    if saved { show("Saved to Files") }
+                }
+                .ignoresSafeArea()
+            }
+            .mcpToast($toast)
         }
         .presentationBackground(.clear)
+    }
+
+    // MARK: Saving
+
+    private func show(_ message: String) {
+        withAnimation(.snappy) { toast = message }
+    }
+
+    /// The original bytes from the server (the viewer's cache holds a decoded UIImage, which
+    /// would re-encode).
+    private func originalData() async -> Data? {
+        try? await appState.client.fetchImage(path: path)
+    }
+
+    private func saveToPhotos() {
+        Task {
+            guard let data = await originalData() else { show("Couldn't load the image"); return }
+            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            guard status == .authorized || status == .limited else {
+                show("Allow MClaude to add photos in Settings")
+                return
+            }
+            do {
+                try await PHPhotoLibrary.shared().performChanges {
+                    PHAssetCreationRequest.forAsset().addResource(with: .photo, data: data, options: nil)
+                }
+                show("Saved to Photos")
+            } catch {
+                show("Couldn't save to Photos")
+            }
+        }
+    }
+
+    private func saveToFiles() {
+        Task {
+            guard let data = await originalData() else { show("Couldn't load the image"); return }
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("image-export", isDirectory: true)
+            let url = dir.appendingPathComponent((path as NSString).lastPathComponent)
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try data.write(to: url, options: .atomic)
+                exportURL = ExportFile(url: url)
+            } catch {
+                show("Couldn't load the image")
+            }
+        }
     }
 
     // MARK: Gestures
@@ -441,5 +515,37 @@ private struct ImageViewer: View {
         let maxY = max(0, (fit.height * scale - size.height) / 2)
         return CGSize(width: min(maxX, max(-maxX, offset.width)),
                       height: min(maxY, max(-maxY, offset.height)))
+    }
+}
+
+private struct ExportFile: Identifiable {
+    let url: URL
+    var id: URL { url }
+}
+
+/// The system "save to Files" picker for one file, copied (the temp original stays ours).
+private struct FileExporter: UIViewControllerRepresentable {
+    let url: URL
+    let onFinish: (Bool) -> Void
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forExporting: [url], asCopy: true)
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+
+    func makeCoordinator() -> Coordinator { Coordinator(onFinish: onFinish) }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onFinish: (Bool) -> Void
+        init(onFinish: @escaping (Bool) -> Void) { self.onFinish = onFinish }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onFinish(true)
+        }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onFinish(false)
+        }
     }
 }
