@@ -275,12 +275,14 @@ final class TranscriptProbe {
         if isBlank {
             guard blankCheck == nil, blankEpisode == nil else { return }
             // Only a blank that lasts 1 s counts (row swaps during layout leave one-frame gaps).
+            // With no events yet it's a first load in flight: 3 s. Ops F-49: a session created a
+            // second earlier had nothing cached, its first load took 1.2 s, and that was reported.
             let work = DispatchWorkItem { [weak self] in
                 self?.blankCheck = nil
                 self?.confirmBlank()
             }
             blankCheck = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + (eventCount == 0 ? 3.0 : 1.0), execute: work)
         } else {
             blankCheck?.cancel()
             blankCheck = nil
