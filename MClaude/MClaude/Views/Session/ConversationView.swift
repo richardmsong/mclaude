@@ -409,6 +409,17 @@ struct ConversationView: View {
         }
     }
 
+    #if DEBUG
+    private func printOffset() {
+        let y: CGFloat = TranscriptProbe.transcriptScrollView(viewportWidth: nil)?.contentOffset.y ?? -1
+        let line = "OFFSET y=\(Int(y)) following=\(isNearBottom) events=\(events.count)\n"
+        FileHandle.standardError.write(Data(line.utf8))
+    }
+    #endif
+
+    /// How close to the newest end a user scroll may end and still count as there (Ops F-48).
+    static let nearNewest: CGFloat = 120
+
     /// The newest end came on or went off screen.
     private func newestEnd(visible: Bool, _ proxy: ScrollViewProxy) {
         guard visible != sentinelVisible else { return }
@@ -578,20 +589,21 @@ struct ConversationView: View {
                 // are far off and keep being revised. Bottom-pinned, every revision moved the bottom
                 // (jumps, blanks, a runaway layout loop that got the app killed: F-38–F-41). Here
                 // the revisions land in the far, old end and the newest row doesn't move.
+                VStack(alignment: .leading, spacing: 2) {
+                // The newest end: the scroll target for following. Outside the lazy stack, so it's
+                // always built: inside it, it was dropped once off screen, and then
+                // scrollTo("bottom") did nothing (Ops F-48: snapped back to "following" 92 pt off
+                // the newest end, the scroll didn't move, and the reply came in 361 pt away). Whether
+                // it's on screen comes from the scroll geometry on iOS 18+ (NewestEndTracking; Ops
+                // F-44), from its own geometry on iOS 17.
+                Color.clear.frame(height: 1).id("bottom")
+                    .onGeometryChange(for: Bool.self) { proxy in
+                        guard let visible = proxy.bounds(of: .scrollView) else { return false }
+                        return CGRect(origin: .zero, size: proxy.size).intersects(visible)
+                    } action: { visible in
+                        if !Self.tracksScrollPhase { newestEnd(visible: visible, proxy) }   // iOS 17
+                    }
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    // The newest end. Visibility from geometry, not onAppear/onDisappear (Ops F-15).
-                    // The newest end: a scroll target. Whether it's on screen comes from the scroll
-                    // geometry on iOS 18+ (below): inside the lazy stack this view is dropped once
-                    // off screen, and a jump can drop it without a last "off screen" report (Ops
-                    // F-44: the offset went 0 -> 607 and the state stayed "at the newest end").
-                    Color.clear.frame(height: 1).id("bottom")
-                        .onGeometryChange(for: Bool.self) { proxy in
-                            guard let visible = proxy.bounds(of: .scrollView) else { return false }
-                            return CGRect(origin: .zero, size: proxy.size).intersects(visible)
-                        } action: { visible in
-                            if !Self.tracksScrollPhase { newestEnd(visible: visible, proxy) }   // iOS 17
-                        }
-                        .onDisappear { if !Self.tracksScrollPhase { newestEnd(visible: false, proxy) } }
                     ForEach(items.reversed(), id: \.id) { item in
                         timelineRow(item, liveGroupId: liveIds.last)
                             .padding(.horizontal, 16)
@@ -610,6 +622,7 @@ struct ConversationView: View {
                 }
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: {
                     TranscriptProbe.shared.stackFrame(lazy: true, $0)   // telemetry (Ops F-37)
+                }
                 }
                 // The 16pt side padding is inside each row (above), not around the stack, so every
                 // scroll target (each row and the bottom sentinel) starts at x = 0. With the padding
@@ -693,8 +706,18 @@ struct ConversationView: View {
                 jumpWatch.awayOnPurpose = false   // the user took over
                 jumpWatch.leftBottomCheck?.cancel()
             }) {
-                // A user scroll ended: follow again only if they ended at the bottom
-                isNearBottom = sentinelVisible
+                // A user scroll ended: follow again only if they ended at the newest end, or within
+                // a few lines of it. Ops F-48: a 99 pt drag left the list 80 pt short of the newest
+                // end while Claude was thinking. The reply arrived unfollowed, the thinking and
+                // working rows it replaced collapsed, and the view landed 583 pt up in the reply.
+                // Within 120 pt counts as the newest end: snap there and follow.
+                if !sentinelVisible, TranscriptProbe.shared.scrollViewShowsBottom(slack: Self.nearNewest) == true {
+                    TranscriptProbe.shared.note(.scrolls, ["source": "near_newest"])   // telemetry
+                    isNearBottom = true
+                    pinToBottom(proxy, animated: true, reason: "near_newest")
+                } else {
+                    isNearBottom = sentinelVisible
+                }
                 // ...and if they ended at the top, load older history
                 historyGate.scrollEnded += 1
             })
@@ -707,6 +730,10 @@ struct ConversationView: View {
             // off screen 3s after the transcript appears (the stale state seen on the phone), as
             // if it had just gone off while following.
             .task {
+                // Ops F-48: `-MClaudePrintOffset YES` prints the offset and following state every 0.5 s
+                if UserDefaults.standard.bool(forKey: "MClaudePrintOffset"), !exportMode {
+                    while !Task.isCancelled { try? await Task.sleep(for: .milliseconds(500)); printOffset() }
+                }
                 guard UserDefaults.standard.bool(forKey: "MClaudeStaleSentinel"), !exportMode else { return }
                 try? await Task.sleep(for: .seconds(3))
                 sentinelVisible = false
@@ -2827,7 +2854,12 @@ private struct JumpDetector: ViewModifier {
                     watch.resetDrift()
                     return
                 }
-                let unexplained = moved - (new.end - old.end)
+                // Explained by anchoring (the content height change) or by nothing at all, whichever
+                // leaves less: at the far end, older history loads and height guesses change beyond
+                // the reader, and the offset only follows a clamp (Ops F-48 simulator run: +60 pt
+                // with the content −271 pt was counted as 331 pt).
+                let anchored = moved - (new.end - old.end)
+                let unexplained = abs(anchored) < abs(moved) ? anchored : moved
                 guard abs(unexplained) >= 1 else { return }
                 let now = Date()
                 if let start = watch.driftStart, now.timeIntervalSince(start) > Self.window { watch.resetDrift() }
@@ -2849,7 +2881,9 @@ private struct JumpDetector: ViewModifier {
                     try? await Task.sleep(for: .milliseconds(300))
                     guard !Task.isCancelled, !motion.userMoving,
                           now.timeIntervalSince(TranscriptProbe.shared.lastAppScrollAt) > 0 else { return }
-                    let lasting = (watch.latestOffset - fromOffset) - (watch.latestEnd - fromEnd)
+                    let total = watch.latestOffset - fromOffset
+                    let anchoredTotal = total - (watch.latestEnd - fromEnd)
+                    let lasting = abs(anchoredTotal) < abs(total) ? anchoredTotal : total
                     guard abs(lasting) > Self.threshold else { return }
                     // Following, and it ended at the bottom: that's where following keeps it, not a
                     // lost place (Ops F-36: 380pt past the end when the drawer opened, then back to
