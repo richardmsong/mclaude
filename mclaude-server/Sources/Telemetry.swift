@@ -17,6 +17,8 @@ final class Telemetry: @unchecked Sendable {
     /// The HTTP request being handled, set by `TelemetryMiddleware` for the handler's task, so
     /// work it starts (a Claude turn) can be its child.
     @TaskLocal static var currentRequest: SpanContext?
+    /// The same request's span, so a handler can add attributes to it (the talk audio route).
+    @TaskLocal static var currentRequestSpan: Span?
 
     /// A span's identity, used to put records inside a trace.
     struct SpanContext: Sendable, Equatable {
@@ -332,7 +334,9 @@ struct TelemetryMiddleware<Context: RequestContext>: RouterMiddleware {
                                               parent: remote, attributes: attrs)
         do {
             let response = try await Telemetry.$currentRequest.withValue(span.context) {
-                try await next(request, context)
+                try await Telemetry.$currentRequestSpan.withValue(span) {
+                    try await next(request, context)
+                }
             }
             let code = Int(response.status.code)
             span.end(attributes: ["http.response.status_code": code], error: code >= 500)

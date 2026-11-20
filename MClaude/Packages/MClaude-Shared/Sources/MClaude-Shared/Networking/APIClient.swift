@@ -62,13 +62,14 @@ public struct APIClient: Sendable {
     }
 
     /// Every request goes through here so the app's network telemetry sees it (NetworkObserver).
-    private func observedData(for request: URLRequest) async throws -> (Data, URLResponse) {
-        guard let start = NetworkObserver.start else { return try await session.data(for: request) }
+    private func observedData(for request: URLRequest,
+                              delegate: URLSessionTaskDelegate? = nil) async throws -> (Data, URLResponse) {
+        guard let start = NetworkObserver.start else { return try await session.data(for: request, delegate: delegate) }
         var traced = request
         let observation = start(request.httpMethod ?? "GET", request.url?.path ?? "")
         traced.setValue(observation.traceparent, forHTTPHeaderField: "traceparent")
         do {
-            let result = try await session.data(for: traced)
+            let result = try await session.data(for: traced, delegate: delegate)
             observation.finish((result.1 as? HTTPURLResponse)?.statusCode, nil)
             return result
         } catch {
@@ -183,16 +184,21 @@ public struct APIClient: Sendable {
 
     // MARK: - Watch Talk (docs/plan-watch-app.md → Server → Talk)
 
-    /// One audio chunk of a talk. Returns the HTTP status and body (`{"text","through"}` on 200).
-    public func talkAudio(sessionId: String, talkId: String, seq: Int, audio: Data) async throws -> (status: Int, data: Data) {
+    /// One audio chunk of a talk. Returns the HTTP status and body (`{"text","through"}` on 200), and
+    /// the request's timing for telemetry (docs/plan-observability.md → Voice input → Watch Talk).
+    public func talkAudio(sessionId: String, talkId: String, seq: Int,
+                          audio: Data) async throws -> (status: Int, data: Data, timing: RequestTiming) {
         var components = URLComponents(url: config.baseURL.appendingPathComponent("sessions/\(sessionId)/talk/\(talkId)/audio"),
                                        resolvingAgainstBaseURL: false)!
         components.queryItems = [URLQueryItem(name: "seq", value: String(seq))]
         var request = authedRequest(url: components.url!, method: "POST")
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.httpBody = audio
-        let (data, response) = try await observedData(for: request)
-        return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
+        let metrics = MetricsCollector()
+        let (data, response) = try await observedData(for: request, delegate: metrics)
+        let http = response as? HTTPURLResponse
+        let timing = RequestTiming(metrics: metrics.value, serverTiming: http?.value(forHTTPHeaderField: "Server-Timing"))
+        return (http?.statusCode ?? 0, data, timing)
     }
 
     /// Finish a talk and send its transcript. Returns the HTTP status and body
