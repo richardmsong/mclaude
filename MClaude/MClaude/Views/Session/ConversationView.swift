@@ -623,6 +623,8 @@ struct ConversationView: View {
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: {
                     TranscriptProbe.shared.stackFrame(lazy: true, $0)   // telemetry (Ops F-37)
                 }
+                // The far (oldest) end: a scroll target for FarEndRecovery, always built.
+                Color.clear.frame(height: 1).id("far_end")
                 }
                 // The 16pt side padding is inside each row (above), not around the stack, so every
                 // scroll target (each row and the bottom sentinel) starts at x = 0. With the padding
@@ -641,6 +643,10 @@ struct ConversationView: View {
             // shifting the whole column left by its padding (the "left-adjusted" glitch). In the
             // flipped list, "bottomLeading" is the visual top and "topLeading" the visual bottom.
             .modifier(NewestEndTracking(following: isNearBottom) { newestEnd(visible: $0, proxy) })
+            .modifier(FarEndRecovery(isUserScrolling: { userScrolling }) {
+                TranscriptProbe.shared.note(.scrolls, ["source": "far_end_recovery"])   // telemetry
+                proxy.scrollTo("far_end", anchor: .bottomLeading)
+            })
             .flippedTranscript()
             .transcriptViewportProbe(sessionId: sessionId, eventCount: events.count)   // telemetry
             .background(Theme.bgPage)
@@ -2719,6 +2725,37 @@ extension ConversationView {
 /// geometry, which reports every offset change (Ops F-44). While following, size changes keep
 /// the newest end in place: on build 163 the keyboard closing grew the list's frame, more rows
 /// were built, and SwiftUI kept an older row still instead, moving the offset 0 -> 607.
+/// iOS 18+: if the offset ends up more than 48 pt past the far (oldest) end while the user isn't
+/// scrolling, and stays there 250 ms, scroll back to that end. The lazy stack's content height
+/// flips between its guess and the real one at the far end; with the keyboard closing there, the
+/// offset was left past the end, an empty gap above the oldest message (Ops F-50: 247 pt on the
+/// phone, 313 pt in the simulator, where it stayed until the next resize).
+private struct FarEndRecovery: ViewModifier {
+    let isUserScrolling: () -> Bool
+    let recover: () -> Void
+    @State private var pastFarEnd = false
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content
+                .onScrollGeometryChange(for: Bool.self) { g in
+                    g.contentSize.height > g.containerSize.height
+                        && g.visibleRect.maxY > g.contentSize.height + g.contentInsets.bottom + 48
+                } action: { _, past in
+                    pastFarEnd = past
+                }
+                .task(id: pastFarEnd) {
+                    guard pastFarEnd else { return }
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard !Task.isCancelled, pastFarEnd, !isUserScrolling() else { return }
+                    recover()
+                }
+        } else {
+            content
+        }
+    }
+}
+
 private struct NewestEndTracking: ViewModifier {
     let following: Bool
     let changed: (Bool) -> Void
@@ -2851,6 +2888,16 @@ private struct JumpDetector: ViewModifier {
                 guard !motion.userMoving,
                       Date().timeIntervalSince(TranscriptProbe.shared.lastAppScrollAt) > 0.8,
                       old.contentHeight > old.containerHeight else {   // not the first layout
+                    watch.resetDrift()
+                    return
+                }
+                // At or past the far (oldest) end, the offset follows the end itself: the visible
+                // height changing (the keyboard closing) or an overscroll settling moves it, and the
+                // oldest rows stay pinned to the top. Ops F-50: scrolled to the top of a short session,
+                // the keyboard closed with the offset 247 pt past the end, it settled, and that was
+                // counted as a 339 pt move.
+                let oldFar = old.contentHeight - old.containerHeight, newFar = new.contentHeight - new.containerHeight
+                if old.offsetY > oldFar + 2 || new.offsetY >= newFar - 2 {
                     watch.resetDrift()
                     return
                 }
