@@ -383,21 +383,38 @@ func buildRouter(monitor: SessionManager, broadcaster: WSBroadcaster, sessionSto
     }
 
     router.post("/sessions/:id/talk/:talkId/audio") { request, context in
+        let received = Date()  // telemetry
         guard let (id, talk) = talkIds(context) else { return Response(status: .badRequest) }
         if let reply = await talkCheck(request, id: id) { return reply }
         guard let seq = request.uri.queryParameters["seq"].flatMap({ Int(String($0)) }), seq >= 0 else {
             return talkJSON(.badRequest, ["error": "seq required"])
         }
+        let bodyStart = Date()  // telemetry
         let body: ByteBuffer
         do { body = try await request.body.collect(upTo: talkMaxChunkBytes) } catch {
             return talkJSON(.contentTooLarge, ["error": "chunk too large"])
         }
+        let handleStart = Date()  // telemetry
+        var response: Response
         switch await talks.audio(session: id, talk: talk, seq: seq, bytes: Data(buffer: body)) {
-        case .ok(let text, let through): return talkJSON(.ok, ["text": text, "through": through])
-        case .closed: return talkJSON(.conflict, ["error": "closed"])
-        case .tooLarge: return talkJSON(.contentTooLarge, ["error": "talk too long"])
-        case .unsupported: return talkJSON(.notImplemented, ["error": "unsupported"])
+        case .ok(let text, let through): response = talkJSON(.ok, ["text": text, "through": through])
+        case .closed: response = talkJSON(.conflict, ["error": "closed"])
+        case .tooLarge: response = talkJSON(.contentTooLarge, ["error": "talk too long"])
+        case .unsupported: response = talkJSON(.notImplemented, ["error": "unsupported"])
         }
+        // telemetry: network (body) vs server (handle) time (docs/plan-observability.md → Voice input → Watch Talk)
+        let bodyMs = handleStart.timeIntervalSince(bodyStart) * 1000
+        let handleMs = Date().timeIntervalSince(handleStart) * 1000
+        if let span = Telemetry.currentRequestSpan {
+            span.setAttribute("mclaude.voice.talk_id", talk)
+            span.setAttribute("mclaude.voice.seq", seq)
+            span.setAttribute("mclaude.voice.bytes", body.readableBytes)
+            span.setAttribute("mclaude.voice.received_ms", Int(received.timeIntervalSince1970 * 1000))
+            span.setAttribute("mclaude.voice.body_ms", Int(bodyMs.rounded()))
+            span.setAttribute("mclaude.voice.handle_ms", Int(handleMs.rounded()))
+        }
+        response.headers[.init("Server-Timing")!] = String(format: "body;dur=%.1f, handle;dur=%.1f", bodyMs, handleMs)
+        return response
     }
 
     router.post("/sessions/:id/talk/:talkId/send") { request, context in

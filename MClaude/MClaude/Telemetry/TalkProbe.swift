@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 /// Watch Talk records (docs/plan-observability.md → Voice input → Watch Talk).
 ///
@@ -21,6 +22,9 @@ final class TalkProbe: @unchecked Sendable {
         var lastActivity = Date()
         var info: [String: Any] = [:]
         var sendAttempts: [[String: Any]] = []
+        /// Network context at the first chunk, and the smallest `ttfb_ms` − `server_ms` (the RTT estimate).
+        var net: [String: Any]?
+        var rttMs: Int?
         var lastSendFailed = false
         init(sessionId: String, span: Telemetry.Span) { self.sessionId = sessionId; self.span = span }
         var ms: Int { Int(Date().timeIntervalSince(start) * 1000) }
@@ -32,6 +36,33 @@ final class TalkProbe: @unchecked Sendable {
     private var lastLostReport = Date.distantPast
     static let abandonAfter: TimeInterval = 90
 
+    /// The current network path (public API), read at each talk's first chunk.
+    private let pathMonitor = NWPathMonitor()
+    private var path: NWPath?
+
+    private init() {
+        pathMonitor.pathUpdateHandler = { [weak self] p in self?.lock.withLock { self?.path = p } }
+        pathMonitor.start(queue: DispatchQueue(label: "talk-probe-path", qos: .utility))
+    }
+
+    /// `{"interface", "vpn", "ifaces", "expensive", "constrained"}` for a path (nil before the first update).
+    static func describe(_ path: NWPath?) -> [String: Any]? {
+        guard let path else { return nil }
+        let interface: String = path.status != .satisfied ? "none"
+            : path.usesInterfaceType(.wifi) ? "wifi" : path.usesInterfaceType(.cellular) ? "cellular"
+            : path.usesInterfaceType(.wiredEthernet) ? "wired" : "other"
+        let names = path.availableInterfaces.map(\.name)
+        return ["interface": interface, "vpn": path.usesInterfaceType(.other) || proxyTunnelActive(),
+                "ifaces": names, "expensive": path.isExpensive, "constrained": path.isConstrained]
+    }
+
+    /// The system proxy settings list scoped tunnel interfaces while a VPN is up (public CFNetwork API).
+    private static func proxyTunnelActive() -> Bool {
+        guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any],
+              let scoped = settings["__SCOPED__"] as? [String: Any] else { return false }
+        return scoped.keys.contains { key in ["utun", "ipsec", "ppp", "tun", "tap"].contains { key.hasPrefix($0) } }
+    }
+
     private func talk(_ talkId: String, sessionId: String) -> Talk {
         if let t = talks[talkId] { return t }
         let t = Talk(sessionId: sessionId, span: Telemetry.shared.startSpan("voice.talk"))
@@ -41,14 +72,31 @@ final class TalkProbe: @unchecked Sendable {
     }
 
     /// One chunk relayed: the iPhone app's state, and the server's status and round trip (or the error).
+    /// Also the hop split: `waitMs` on the iPhone before the upload, `wcsMs` watch→iPhone by the two
+    /// clocks, and the request's timing (URLSession metrics and the server's `Server-Timing`).
     func chunk(talkId: String, sessionId: String, seq: Int, bytes: Int, background: Bool,
-               ms: Int, status: Int?, error: Error?) {
+               ms: Int, status: Int?, error: Error?, waitMs: Int? = nil, wcsMs: Int? = nil, timing: RequestTiming? = nil) {
         lock.withLock {
             let t = talk(talkId, sessionId: sessionId)
+            if t.net == nil { t.net = Self.describe(path) }
             var entry: [String: Any] = ["t": t.ms, "seq": seq, "bytes": bytes,
                                         "app": background ? "background" : "foreground", "ms": ms]
             if let status { entry["status"] = status }
             if let error { entry["error"] = String(describing: error) }
+            if let waitMs { entry["wait_ms"] = waitMs }
+            if let wcsMs { entry["wcs_ms"] = wcsMs }
+            if let timing {
+                if let v = timing.reused { entry["reused"] = v }
+                if let v = timing.proto { entry["proto"] = v }
+                if let v = timing.dnsMs { entry["dns_ms"] = v }
+                if let v = timing.connectMs { entry["connect_ms"] = v }
+                if let v = timing.tlsMs { entry["tls_ms"] = v }
+                if let v = timing.ttfbMs { entry["ttfb_ms"] = v }
+                let handle = timing.server["handle"].map { Int($0.rounded()) }
+                if let handle { entry["server_ms"] = handle }
+                if let v = timing.server["body"] { entry["body_ms"] = Int(v.rounded()) }
+                if let ttfb = timing.ttfbMs, let handle { t.rttMs = min(t.rttMs ?? .max, max(0, ttfb - handle)) }
+            }
             if t.relay.count < 1200 { t.relay.append(entry) }
             if error == nil, status == 200 { t.relayed += 1 } else { t.relayFailed += 1 }
             if background { t.background += 1 }
@@ -86,6 +134,7 @@ final class TalkProbe: @unchecked Sendable {
     private func log(_ t: Talk, talkId: String, outcome: String, finalText: String, server: String,
                      sendRoundTripMs: Int? = nil) {
         let info = t.info
+        let net = t.net ?? lock.withLock { Self.describe(path) } ?? [:]
         let finalWords = VoiceProbe.words(finalText)
         let longest = info["longestWords"] as? Int ?? 0
         let short = longest >= 5 && Double(finalWords) < 0.8 * Double(longest)
@@ -93,7 +142,7 @@ final class TalkProbe: @unchecked Sendable {
         let body = Telemetry.json([
             "watch": info["timeline"] ?? [], "relay": t.relay, "send_attempts": t.sendAttempts,
             "final": finalText, "server": server,
-            "watch_build": info["watchBuild"] ?? NSNull(), "watchos": info["watchOS"] ?? NSNull(),
+            "watch_build": info["watchBuild"] ?? NSNull(), "watchos": info["watchOS"] ?? NSNull(), "net": net,
         ] as [String: Any])
         let attrs: [String: Any] = [
             "mclaude.origin": "watch",
@@ -111,6 +160,9 @@ final class TalkProbe: @unchecked Sendable {
             "mclaude.voice.rtt_p50_ms": info["rttP50"] as? Int ?? -1,
             "mclaude.voice.rtt_max_ms": info["rttMax"] as? Int ?? -1,
             "mclaude.voice.send_ms": sendRoundTripMs.map { $0 + (info["sendWaitMs"] as? Int ?? 0) } ?? -1,
+            "mclaude.net.interface": net["interface"] as? String ?? "unknown",
+            "mclaude.net.vpn": net["vpn"] as? Bool ?? false,
+            "mclaude.net.rtt_ms": t.rttMs ?? -1,
         ]
         let ctx = t.span.context
         Telemetry.shared.log("mclaude.voice.talk", body: body, attributes: attrs, in: ctx, severity: lost ? 13 : 9)

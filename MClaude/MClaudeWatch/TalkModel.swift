@@ -143,7 +143,7 @@ final class TalkModel {
         note("chunks", ["seqs": seqs, "tries": seqs.map { tries[$0] ?? 1 },
                         "bytes": seqs.reduce(0) { $0 + chunks[$1].count }])
         let message: [String: Any] = [WatchSnapshot.requestKey: WatchSnapshot.requestTalkChunk, "id": sessionId,
-                                      "talk": talkId,
+                                      "talk": talkId, "sentAt": Int(sentAt.timeIntervalSince1970 * 1000),
                                       "chunks": seqs.map { ["seq": $0, "audio": chunks[$0]] as [String: Any] }]
         Task {
             let reply = await store.talkRequest(message, timeout: Self.chunkTimeout)
@@ -177,7 +177,9 @@ final class TalkModel {
         let through = reply["through"] as? Int ?? -1
         let text = reply["text"] as? String ?? ""
         let words = text.split(whereSeparator: \.isWhitespace).count
-        note("chunks_reply", ["seqs": seqs, "ms": ms, "through": through, "words": words])
+        var entry: [String: Any] = ["seqs": seqs, "ms": ms, "through": through, "words": words]
+        if let phoneMs = reply["phoneMs"] as? Int { entry["phone_ms"] = phoneMs; entry["hop_ms"] = ms - phoneMs }
+        note("chunks_reply", entry)
         if through >= shownThrough {
             shownThrough = through
             transcript = text

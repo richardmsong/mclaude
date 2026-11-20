@@ -16,6 +16,20 @@ Docker Compose project `mclaude-obs`:
 - Stop: `docker compose down`. This keeps the data volumes; never add `-v` unless you mean to delete the data.
 - Logs: `docker compose logs -f obs-api` (or `otel-collector`, `clickhouse`).
 - Query: `./query.sh "SELECT ... FROM otel_logs ..."` (read-only).
+- Watch Talk, which hop is slow: `./query.sh "$(cat talk-hops.sql)"` gives p50/p90 per UTC day (live data, last 30 days) for each hop of a chunk:
+
+  | Hop | Field | What |
+  |---|---|---|
+  | 0 | watch `chunks_reply.ms` | the whole chunk round trip the watch sees |
+  | 1 | watch `chunks_reply.hop_ms` | watch↔iPhone both ways: the round trip minus the iPhone's `phone_ms` (no clocks compared) |
+  | 2 | relay `wcs_ms` | watch→iPhone one way, by the two clocks (off by their skew) |
+  | 3 | relay `wait_ms` | on the iPhone, before the upload starts |
+  | 4 | relay `ms` | iPhone→server upload and reply |
+  | 5 | relay `ms` − `server_ms` | the network part of 4 |
+  | 6 | relay `connect_ms` where `reused` = false | TCP + TLS for a new connection (part of 4) |
+  | 7 | relay `server_ms` | the Mac handling the chunk (`Server-Timing` `handle`) |
+
+  Talks from builds before 170 only have rows 0 and 4. The talk record's attributes add `mclaude.net.interface`, `mclaude.net.vpn` and `mclaude.net.rtt_ms`; the body's `net` has the interface names.
 
 ## Obs API
 

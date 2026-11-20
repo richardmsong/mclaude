@@ -219,6 +219,7 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
     /// A talk chunk, send or cancel from the watch, answered as soon as the server replies. Each
     /// runs in its own background task, so they keep going while the iPhone is in a pocket.
     private func handleTalk(_ type: String, _ message: [String: Any], replyHandler: @escaping ([String: Any]) -> Void) {
+        let received = Date()   // telemetry
         guard let client = client() else { replyHandler(["error": WatchSnapshot.Failure.signedOut.rawValue]); return }
         guard let id = message["id"] as? String, let talk = message["talk"] as? String else {
             replyHandler(["error": "server"]); return
@@ -228,7 +229,8 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
             defer { if task != .invalid { UIApplication.shared.endBackgroundTask(task) } }
             switch type {
             case WatchSnapshot.requestTalkChunk:
-                await relayChunk(client, id: id, talk: talk, message: message, replyHandler: replyHandler)
+                await relayChunk(client, id: id, talk: talk, message: message, received: received,
+                                 replyHandler: replyHandler)
             case WatchSnapshot.requestTalkSend:
                 await relaySend(client, id: id, talk: talk, message: message, replyHandler: replyHandler)
             default:
@@ -242,8 +244,15 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
 
     /// Posts each chunk in the message to the server, in order. Replies with the transcript and
     /// `through` from the last one the server took, and every seq it took.
-    private func relayChunk(_ client: APIClient, id: String, talk: String, message: [String: Any],
-                            replyHandler: @escaping ([String: Any]) -> Void) async {
+    private func relayChunk(_ client: APIClient, id: String, talk: String, message: [String: Any], received: Date,
+                            replyHandler watchReply: @escaping ([String: Any]) -> Void) async {
+        // telemetry: every reply carries the iPhone's handling time, and the watch→iPhone time by the two clocks
+        let replyHandler: ([String: Any]) -> Void = { reply in
+            var reply = reply
+            reply["phoneMs"] = Int(Date().timeIntervalSince(received) * 1000)
+            watchReply(reply)
+        }
+        let wcsMs = (message["sentAt"] as? Int).map { Int(received.timeIntervalSince1970 * 1000) - $0 }
         let chunks = (message["chunks"] as? [[String: Any]] ?? []).compactMap { c -> (Int, Data)? in
             guard let seq = c["seq"] as? Int, let audio = c["audio"] as? Data else { return nil }
             return (seq, audio)
@@ -255,10 +264,12 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
         var failure: String?
         for (seq, audio) in chunks {
             let started = Date()
+            let waitMs = Int(started.timeIntervalSince(received) * 1000)   // telemetry
             do {
-                let (status, data) = try await client.talkAudio(sessionId: id, talkId: talk, seq: seq, audio: audio)
+                let (status, data, timing) = try await client.talkAudio(sessionId: id, talkId: talk, seq: seq, audio: audio)
                 TalkProbe.shared.chunk(talkId: talk, sessionId: id, seq: seq, bytes: audio.count, background: background,
-                                       ms: Int(Date().timeIntervalSince(started) * 1000), status: status, error: nil)
+                                       ms: Int(Date().timeIntervalSince(started) * 1000), status: status, error: nil,
+                                       waitMs: waitMs, wcsMs: wcsMs, timing: timing)
                 if status == 200 {
                     let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
                     delivered.append(seq)
@@ -271,7 +282,8 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
                 }
             } catch {
                 TalkProbe.shared.chunk(talkId: talk, sessionId: id, seq: seq, bytes: audio.count, background: background,
-                                       ms: Int(Date().timeIntervalSince(started) * 1000), status: nil, error: error)
+                                       ms: Int(Date().timeIntervalSince(started) * 1000), status: nil, error: error,
+                                       waitMs: waitMs, wcsMs: wcsMs, timing: nil)
                 failure = "server"
             }
         }
