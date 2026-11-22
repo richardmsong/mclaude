@@ -94,8 +94,10 @@ final class AppState {
         let api = client
         Telemetry.shared.uploadScreenshot = { data in try? await api.uploadScreenshot(imageData: data) }
         Telemetry.shared.configure(serverHost: serverHost)
+        let probeURL = ServerConfig(host: serverHost, port: serverPort).baseURL
         Task { @MainActor [weak self] in
             AppVitals.shared.start(connected: { [weak self] in self?.isConnected ?? false })
+            ServerProbe.shared.configure(baseURL: probeURL)
         }
     }
 
