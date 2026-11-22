@@ -227,6 +227,14 @@ Richard, 2026-11-08: "implement the system map/visual obs layer", covering phone
 - **Phone** (already sending), plus:
   - **Vitals:** every 10 s while in the foreground, gauges `mclaude.app.cpu` (percent of one core), `mclaude.app.memory` (footprint, bytes), and `mclaude.app.connected` (1 or 0, the WebSocket).
   - **Main-thread stalls:** a watchdog thread pings the main thread every 50 ms. A stall of 250 ms or more becomes a `mclaude.app.stall` log record (duration, screen, session), sampled at 100%. Its body carries when the stall started and the transcript probe's ring buffers, read on the main thread right after it (so they show the work that ran before and during it, such as history pages, loads and scrolls; Ops F-10). While the main thread hasn't answered for 250 ms, the watchdog also samples its call stack every 100 ms, up to 12 samples, until it answers. Each sample suspends the main thread for a few microseconds and reads pc, lr and the frame-pointer chain (up to 48 frames) into preallocated buffers; nothing allocates or locks while it's suspended. The record gets `main_stack_samples` (each frame `Image+0xoffset`) and `main_stack_images` (image → UUID). To symbolicate MClaude frames: `atos -o <archive>/dSYMs/MClaude.app.dSYM/Contents/Resources/DWARF/MClaude -arch arm64 -l 0x100000000 <0x100000000 + offset>`. Ops F-51 (build 171): a 1.2 s stall right before the keyboard appeared, with nothing in the rings to say whose work it was. 18 of 280 stalls in two weeks ended as the keyboard came up.
+  - **Server probe:** in the foreground, every 30 s and once each time the app becomes active, the phone sends `GET /health` to the configured server. It has its own small connection, so it adds no HTTP client span and doesn't touch the WebSocket. Each probe has an 8 s timeout, and there is only one at a time (a tick is skipped while one is still out). Each probe writes one `mclaude.net.probe` log record:
+    - `outcome`: `ok` (200), `http_error` (any other status), `timeout`, `dns`, `connect` (couldn't connect, or the connection was lost), `tls`, `offline` (the phone has no network), or `other`
+    - `duration_ms`; `http.response.status_code` (-1 if there's no response); for errors, `error.domain` and `error.code`
+    - `reused` (whether it ran on an existing connection), plus `connect_ms` and `tls_ms` when it opened a new one (-1 otherwise)
+    - `mclaude.net.interface` (`wifi`, `cellular`, `wired`, `other` or `none`) and `mclaude.net.vpn`, as in the voice talk record
+    - severity INFO for `ok`, WARN otherwise
+
+    The records go through the outbox like everything else, so probes that fail while the phone can't reach the Mac are kept and sent once it can. That shows, from the phone's side, when the path to the server broke and how (Richard, 2026-11-22: in China, MClaude traffic rides a WireGuard tunnel inside a Hong Kong proxy, and a silent 10-minute freeze could only be pieced together from the Mac). The probe isn't used by the map.
   - **HTTP client spans** for every request to mclaude-server: `HTTP <method>`, with method, path template, status and duration. Each request carries a W3C `traceparent` header, so the server's span joins the same trace.
 - **mclaude-server** (`service.name` = `mclaude-server`), with the same kind of built-in OTLP/JSON exporter as the app, sending to the local collector:
   - **Request spans** (server kind) for every HTTP request: method, route, status, duration, session ID. They continue the phone's trace from `traceparent`.
@@ -425,6 +433,14 @@ Claude queries ClickHouse with SQL through `mclaude-obs/query.sh`, which is read
   ORDER BY Timestamp DESC LIMIT 20
   ```
 - **Symbolicating a MetricKit stack:** each frame has a binary UUID and an offset. The dSYM for build N is in `/tmp/MClaude-N.xcarchive/dSYMs/` (from `/deploy-ios`). Check its UUID with `dwarfdump --uuid`, then run `atos -arch arm64 -o <dSYM>/Contents/Resources/DWARF/MClaude -l 0x100000000 <0x100000000 + offset>`.
+- **Phone→server probes per minute** (failures show when and how the path broke):
+  ```sql
+  SELECT toStartOfMinute(Timestamp) AS m, LogAttributes['outcome'] AS outcome, count(),
+         round(avg(toInt32OrZero(LogAttributes['duration_ms']))) AS avg_ms
+  FROM otel_logs
+  WHERE EventName = 'mclaude.net.probe' AND Timestamp > now() - INTERVAL 1 DAY
+  GROUP BY m, outcome ORDER BY m
+  ```
 - **Everything in one send's trace:**
   ```sql
   SELECT Timestamp, EventName, Body, LogAttributes
