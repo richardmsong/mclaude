@@ -14,13 +14,30 @@ final class AppVitals {
     private var connected: () -> Bool = { false }
     private var started = false
 
+    #if DEBUG
+    @inline(never) static func debugBusyStall() {
+        let end = CACurrentMediaTime() + 1.2
+        var x = 0.0
+        while CACurrentMediaTime() < end { x += sin(x) + 1 }
+        if x < 0 { print(x) }
+    }
+    #endif
+
     /// `connected`: whether the WebSocket to mclaude-server is up right now.
     func start(connected: @escaping () -> Bool) {
         self.connected = connected
         guard !started else { return }
         started = true
         installNetworkObserver()
+        StallWatchdog.shared.sampler.captureMainThread()   // start() runs on the main thread
         StallWatchdog.shared.start()
+        #if DEBUG
+        // Simulator check (Ops F-51): `-MClaudeTestStall YES` blocks the main thread for 1.2 s,
+        // 8 s after launch, in debugBusyStall(), which the stall record's stack samples should show.
+        if UserDefaults.standard.bool(forKey: "MClaudeTestStall") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { Self.debugBusyStall() }
+        }
+        #endif
         let nc = NotificationCenter.default
         nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { AppVitals.shared.resume() }
@@ -129,6 +146,8 @@ final class StallWatchdog: @unchecked Sendable {
     private var activeSince = CACurrentMediaTime()
     private var running = false
     private var lastReport = 0.0
+    /// Samples the main thread's stack while it's stuck (Ops F-51).
+    let sampler = MainThreadSampler()
 
     func setActive(_ value: Bool) {
         lock.lock()
@@ -159,9 +178,16 @@ final class StallWatchdog: @unchecked Sendable {
             let sent = CACurrentMediaTime()
             let answered = DispatchSemaphore(value: 0)
             DispatchQueue.main.async { answered.signal() }
-            _ = answered.wait(timeout: .now() + 10)
+            // Not answered in 250 ms: sample the main thread's stack every 100 ms until it is
+            // (up to 12 samples), so the record says what it was doing.
+            sampler.reset()
+            if answered.wait(timeout: .now() + 0.25) == .timedOut {
+                repeat { sampler.sample() } while answered.wait(timeout: .now() + 0.1) == .timedOut
+                    && CACurrentMediaTime() - sent < 10
+            }
             let stall = CACurrentMediaTime() - sent
             guard stall >= 0.25 else { continue }
+            let stacks = sampler.report()   // the main thread is free again: dladdr is safe
 
             lock.lock()
             // Ignore waits that span going to the background and back (the process was suspended).
@@ -182,6 +208,7 @@ final class StallWatchdog: @unchecked Sendable {
                     iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
                     body["stall_started_at"] = iso.string(from: started)
                     body["duration_ms"] = Int(stall * 1000)
+                    for (k, v) in stacks { body[k] = v }
                     Telemetry.shared.log("mclaude.app.stall", body: Telemetry.json(body), attributes: [
                         "duration_ms": Int(stall * 1000),
                         "mclaude.session_id": Telemetry.shared.contextSessionId,
