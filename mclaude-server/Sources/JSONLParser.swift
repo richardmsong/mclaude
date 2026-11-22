@@ -30,13 +30,21 @@ enum JSONLParser {
         }
     }
 
+    /// FNV-1a 64-bit of the UTF-8 bytes, as 16 hex digits: the same across processes and launches.
+    static func stableHash(_ s: String) -> String {
+        var h: UInt64 = 0xcbf2_9ce4_8422_2325
+        for b in s.utf8 { h ^= UInt64(b); h = h &* 0x0000_0100_0000_01b3 }
+        return String(format: "%016llx", h)
+    }
+
     static func parseQueueOperation(json: [String: Any], timestamp: String) -> SessionEvent? {
         guard json["operation"] as? String == "enqueue",
               let raw = json["content"] as? String else { return nil }
         let content = SessionManager.visibleText(ofUserLine: raw)   // the server's hidden messages
         guard !content.isEmpty else { return nil }
-        let seed = "\(timestamp)-\(content)"
-        let syntheticUuid = "q-\(seed.hashValue)"
+        // A stable id: String.hashValue is seeded per process, so after a server restart the same
+        // queued message came back under a new id, and the phone rebuilt its row (Ops F-52).
+        let syntheticUuid = "q-" + stableHash("\(timestamp)-\(content)")
         return SessionEvent(uuid: syntheticUuid, timestamp: timestamp, type: .user,
                             text: content, thinking: nil, toolUse: nil, toolResults: nil,
                             model: nil, durationMs: nil)
