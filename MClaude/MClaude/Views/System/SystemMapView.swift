@@ -396,7 +396,10 @@ struct SystemMapView: View {
 // MARK: - Board (boxes and lines)
 
 /// Fixed two-column layout from the wireframe: Phone, Mac, Obs on the left; Server, Claude,
-/// Bedrock on the right. Lines are drawn in a Canvas behind the boxes; Mac and Obs have none.
+/// Bedrock on the right. While the API returns a `proxy` node (the China-trip tunnel), the HK proxy
+/// box takes Server's place at the top right and the right column moves down a row
+/// (docs/plan-observability.md → Map screen). Lines are drawn in a Canvas behind the boxes; Mac and
+/// Obs have none.
 private struct MapBoard: View {
     let map: ObsMap
     let onTap: (String) -> Void
@@ -405,9 +408,22 @@ private struct MapBoard: View {
         "phone": (0, 0), "mac": (0, 1), "obs": (0, 2),
         "server": (1, 0), "claude": (1, 1), "bedrock": (1, 2),
     ]
+    static let proxySlots: [String: (col: Int, row: Int)] = [
+        "phone": (0, 0), "mac": (0, 1), "obs": (0, 2),
+        "proxy": (1, 0), "server": (1, 1), "claude": (1, 2), "bedrock": (1, 3),
+    ]
     static let defaultLabels = ["phone": "Phone", "server": "Server", "claude": "Claude",
-                                "bedrock": "Bedrock", "mac": "Mac", "obs": "Obs"]
+                                "bedrock": "Bedrock", "mac": "Mac", "obs": "Obs", "proxy": "HK proxy"]
     static let order = ["phone", "server", "mac", "claude", "obs", "bedrock"]
+    static let proxyOrder = ["phone", "proxy", "mac", "server", "obs", "claude", "bedrock"]
+
+    private var hasProxy: Bool { map.nodes.contains { $0.id == "proxy" } }
+    private var slots: [String: (col: Int, row: Int)] { hasProxy ? Self.proxySlots : Self.slots }
+
+    /// The edges to draw. With a proxy box the API also keeps phone–server (for older builds).
+    private var edges: [ObsEdge] {
+        hasProxy ? map.edges.filter { !($0.from == "phone" && $0.to == "server") } : map.edges
+    }
 
     /// A node the API didn't return: drawn as "no data", never as healthy.
     static func placeholder(_ id: String) -> ObsNode {
@@ -418,16 +434,19 @@ private struct MapBoard: View {
     private let boxH: CGFloat = 78
     private let gapY: CGFloat = 34
 
-    private var height: CGFloat { boxH * 3 + gapY * 2 }
+    private var height: CGFloat {
+        let rows = CGFloat((slots.values.map(\.row).max() ?? 2) + 1)
+        return boxH * rows + gapY * (rows - 1)
+    }
 
     private func frame(_ id: String, width: CGFloat) -> CGRect? {
-        guard let slot = Self.slots[id] else { return nil }
+        guard let slot = slots[id] else { return nil }
         let x = slot.col == 0 ? 4 : width - boxW - 4
         return CGRect(x: x, y: CGFloat(slot.row) * (boxH + gapY), width: boxW, height: boxH)
     }
 
     private func nodes() -> [ObsNode] {
-        Self.order.map { id in map.nodes.first { $0.id == id } ?? Self.placeholder(id) }
+        (hasProxy ? Self.proxyOrder : Self.order).map { id in map.nodes.first { $0.id == id } ?? Self.placeholder(id) }
     }
 
     /// Start and end points of an edge: horizontal between columns, vertical within one.
@@ -446,7 +465,7 @@ private struct MapBoard: View {
             let w = geo.size.width
             ZStack(alignment: .topLeading) {
                 Canvas { ctx, _ in
-                    for e in map.edges {
+                    for e in edges {
                         guard let seg = segment(e, width: w) else { continue }
                         let (p, q) = (seg.0, seg.1)
                         var path = Path()
@@ -459,8 +478,8 @@ private struct MapBoard: View {
                 }
                 .accessibilityHidden(true)
 
-                ForEach(map.edges.indices, id: \.self) { i in
-                    let e = map.edges[i]
+                ForEach(edges.indices, id: \.self) { i in
+                    let e = edges[i]
                     if let seg = segment(e, width: w), let label = e.label, !label.isEmpty {
                         let (p, q, vertical) = (seg.0, seg.1, seg.vertical)
                         edgeLabel(label, edge: e)
