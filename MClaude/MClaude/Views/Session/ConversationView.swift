@@ -2726,6 +2726,39 @@ extension ConversationView {
 /// geometry, which reports every offset change (Ops F-44). While following, size changes keep
 /// the newest end in place: on build 163 the keyboard closing grew the list's frame, more rows
 /// were built, and SwiftUI kept an older row still instead, moving the offset 0 -> 607.
+/// No status-bar scroll-to-top for the flipped transcript (Ops F-56). UIKit's scroll-to-top scrolls
+/// the transcript's scroll view to offset 0, which in the flipped list is the newest message: a
+/// reader up in the history who tapped the status bar to go up was sent to the bottom. This turns
+/// scroll-to-top off on the transcript's scroll view and the scroll views inside it (text views,
+/// code blocks), once a second as rows build them. A status-bar tap now does nothing there. (A
+/// hidden scroll view to take the tap and go to the top instead never received it in the
+/// simulator, so the tap isn't redirected.)
+private struct ScrollToTopDisabler: UIViewRepresentable {
+    func makeUIView(context: Context) -> DisablerView { DisablerView(frame: .zero) }
+    func updateUIView(_ v: DisablerView, context: Context) { v.disable() }
+
+    final class DisablerView: UIView {
+        private var timer: Timer?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            timer?.invalidate(); timer = nil
+            guard window != nil else { return }
+            DispatchQueue.main.async { [weak self] in self?.disable() }
+            timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.disable() }
+            }
+        }
+        func disable() {
+            guard let sv = TranscriptProbe.transcriptScrollView(viewportWidth: nil) else { return }
+            var stack: [UIView] = [sv]
+            while let v = stack.popLast() {
+                if let s = v as? UIScrollView, s.scrollsToTop { s.scrollsToTop = false }
+                stack.append(contentsOf: v.subviews)
+            }
+        }
+    }
+}
+
 /// iOS 18+: if the offset ends up more than 48 pt past the far (oldest) end while the user isn't
 /// scrolling, and stays there 250 ms, scroll back to that end. The lazy stack's content height
 /// flips between its guess and the real one at the far end; with the keyboard closing there, the
@@ -2739,6 +2772,7 @@ private struct FarEndRecovery: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
             content
+                .background(ScrollToTopDisabler())
                 .onScrollGeometryChange(for: Bool.self) { g in
                     g.contentSize.height > g.containerSize.height
                         && g.visibleRect.maxY > g.contentSize.height + g.contentInsets.bottom + 48
