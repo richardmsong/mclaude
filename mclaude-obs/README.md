@@ -49,6 +49,7 @@ Node and edge states follow the "State rules" table in the plan. Notes on how th
 - **Presence.** Heartbeats and current values (phone vitals, the server `up` beat, the Mac metrics) look back `max(window, 45 s)`, so a short window doesn't flap to "no data" between beats. Event-based rules use the window as given.
 - **Server, slow requests.** These routes are excluded from the 5 s rule: `/input`, `/answer` and `/approve` (user input), `/ws`, and the uploads `/screenshots`, `/videos` and `/files`.
 - **Bedrock.** Model requests come from `claude_code.llm_request` spans, or from the `claude_code.api_request` events when there are no spans. Model errors are errored spans plus `claude_code.api_error` events. With no requests in the window, the state is `ok` with value `idle`. When Claude itself has no data, the state is `nodata`.
+- **Phone edge and the HK proxy box.** A server probe (`mclaude.net.probe`) that didn't return `ok` makes the phone's edge failing, and one ≥2 s makes it degraded. Its label shows the median probe time, or the HTTP median when there are no probes. While the tunnel checker's latest `mclaude.tunnel.active` is 1, a `proxy` node ("HK proxy") is added and the phone's edge becomes phone–proxy, plus proxy–server. The tunnel being quiet ≥75 s while the phone has vitals also makes the phone's edge failing. A `phone`–`server` edge with the same state is kept for app builds ≤175, which don't know the proxy box. The round trip is shown only when the latest ping answered.
 - **Edges that aren't in the table.**
   - server–claude: `nodata` if the server has no data, and `degraded` if a `claude.turn` span failed.
   - claude–bedrock: mirrors the Bedrock node.
@@ -61,7 +62,7 @@ Node and edge states follow the "State rules" table in the plan. Notes on how th
   - It ignores latency, the WebSocket state, Mac load and ingest lag.
 - **Pins** are `mclaude.rule.broken` records.
 
-Service names default to `mclaude-ios`, `mclaude-server`, `claude-code` and `mac-host`. They can be overridden with comma-separated lists in `OBS_PHONE_SERVICES`, `OBS_SERVER_SERVICES`, `OBS_CLAUDE_SERVICES` and `OBS_MAC_SERVICES`, for example to point a throwaway instance at synthetic test services:
+Service names default to `mclaude-ios`, `mclaude-server`, `claude-code`, `mac-host` and `wg-home-catcher` (the tunnel checker). They can be overridden with comma-separated lists in `OBS_PHONE_SERVICES`, `OBS_SERVER_SERVICES`, `OBS_CLAUDE_SERVICES`, `OBS_MAC_SERVICES` and `OBS_TUNNEL_SERVICES`, for example to point a throwaway instance at synthetic test services:
 
 ```sh
 docker run --rm -d --name obs-api-test --network mclaude-obs_default -p 127.0.0.1:4321:4320 \

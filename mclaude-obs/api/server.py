@@ -51,6 +51,8 @@ PHONE = _services("OBS_PHONE_SERVICES", "mclaude-ios")
 SERVER = _services("OBS_SERVER_SERVICES", "mclaude-server")
 CLAUDE = _services("OBS_CLAUDE_SERVICES", "claude-code")
 MAC = _services("OBS_MAC_SERVICES", "mac-host")
+# The Mac-side checker for the China-trip tunnel (docs/plan-observability.md -> What feeds it -> Tunnel).
+TUNNEL = _services("OBS_TUNNEL_SERVICES", "wg-home-catcher")
 ALL_SERVICES = PHONE + SERVER + CLAUDE + MAC
 
 # Thresholds (State rules table).
@@ -210,7 +212,13 @@ MAP_METRICS = [
     "system.cpu.utilization", "system.memory.utilization", "system.memory.usage", "system.cpu.load_average.1m",
     "process.cpu.utilization", "process.memory.usage",
     "system.filesystem.usage",
+    "mclaude.tunnel.active", "mclaude.tunnel.quiet_s", "mclaude.tunnel.vm_reachable", "mclaude.tunnel.vm_direct",
+    "mclaude.tunnel.vm_rtt_ms", "mclaude.tunnel.vm_proxy_up",
 ]
+# Tunnel quiet this long while the app is open (vitals present) means it froze: the phone's
+# WireGuard keepalive moves hk-proxy's receive counter every 25 s.
+TUNNEL_QUIET_FAILING_S = 75
+PROBE_SLOW_MS = 2000
 
 # Free space on the Mac's data volume (the disk filled up on 2026-11-08 and took OrbStack and the
 # whole stack down without warning). Amber below 15 GB, red below 5 GB; red also opens an Ops finding.
@@ -245,6 +253,20 @@ FROM (
                     nullIf(SpanAttributes['url.path'], ''), '') AS path
     FROM otel_traces
     WHERE {window_cond('Timestamp')} AND ServiceName IN {{svcs:Array(String)}} AND {LIVE_COND} AND startsWith(SpanName, 'HTTP ')
+)
+"""
+
+# Phone -> server health probes (mclaude.net.probe log records).
+Q_PROBE = f"""
+SELECT count() AS n,
+       countIf(outcome != 'ok') AS failed,
+       anyIf(outcome, outcome != 'ok') AS fail_outcome,
+       quantileExact(0.5)(ms) AS median_ms,
+       max(ms) AS max_ms
+FROM (
+    SELECT LogAttributes['outcome'] AS outcome, toFloat64OrZero(LogAttributes['duration_ms']) AS ms
+    FROM otel_logs
+    WHERE {window_cond('Timestamp')} AND ServiceName IN {{svcs:Array(String)}} AND {LIVE_COND} AND EventName = 'mclaude.net.probe'
 )
 """
 
@@ -466,7 +488,8 @@ def api_map(qs):
     deadline = Deadline(REQUEST_BUDGET_S)
 
     r = run_all({
-        "metrics": (Q_METRICS, {"p0": p0, "t1": t1, "svcs": ALL_SERVICES, "metrics": MAP_METRICS}),
+        "metrics": (Q_METRICS, {"p0": p0, "t1": t1, "svcs": ALL_SERVICES + TUNNEL, "metrics": MAP_METRICS}),
+        "probe": (Q_PROBE, {**w, "svcs": PHONE}),
         "events": (Q_EVENTS, {**w, "svcs": ALL_SERVICES, "events": MAP_EVENTS}),
         "http": (Q_PHONE_HTTP, {**w, "svcs": PHONE, "slow_ns": PHONE_HTTP_SLOW_MS * 1_000_000}),
         "req": (Q_SERVER_REQ, {**w, "svcs": SERVER, "slow_ns": SERVER_SLOW_MS * 1_000_000,
@@ -508,24 +531,72 @@ def api_map(qs):
         "cpu_pct": rnd(cpu), "memory_mb": mem_mb, "stalls": len(stalls), "max_stall_ms": rnd(stall_max, 0) if stalls else None,
         "rule_breaks": len(rules), "ws_connected": None if connected is None else connected >= 0.5}))
 
-    # phone - server
+    # tunnel (China trip): the HK proxy box sits between phone and server while it's in use
+    t_active = m.latest(TUNNEL, "mclaude.tunnel.active")
+    tunnel = t_active is not None and t_active >= 0.5
+    quiet_s = m.latest(TUNNEL, "mclaude.tunnel.quiet_s")
+    vm_reach = m.latest(TUNNEL, "mclaude.tunnel.vm_reachable")
+    vm_direct = m.latest(TUNNEL, "mclaude.tunnel.vm_direct")
+    vm_rtt = m.latest(TUNNEL, "mclaude.tunnel.vm_rtt_ms")
+    proxy_up = m.latest(TUNNEL, "mclaude.tunnel.vm_proxy_up")
+
+    # phone - server (or phone - proxy while the tunnel is in use)
     h = r["http"][0] if r["http"] else {}
     hn = int(h.get("n") or 0)
     h_median = num(h.get("median_ms")) if hn else None
+    pr = r["probe"][0] if r["probe"] else {}
+    pn = int(pr.get("n") or 0)
+    p_median = num(pr.get("median_ms")) if pn else None
+    p_max = num(pr.get("max_ms")) if pn else None
     if not has_vitals:
         es, ereason, elabel = "nodata", "phone has no data", "no data"
     else:
         ws = "ws" if connected is None or connected >= 0.5 else "ws down"
-        elabel = ws + (f" · {fmt_ms(h_median)}" if h_median is not None else "")
+        shown = p_median if p_median is not None else h_median
+        elabel = ws + (f" · {fmt_ms(shown)}" if shown is not None else "")
         if connected is not None and connected < 0.5:
             es, ereason = "failing", "phone WebSocket disconnected"
+        elif int(pr.get("failed") or 0):
+            es, ereason = "failing", f"{pr['failed']} of {pn} server probe(s) failed ({pr.get('fail_outcome') or '?'})"
+        elif tunnel and quiet_s is not None and quiet_s >= TUNNEL_QUIET_FAILING_S:
+            es, ereason = "failing", f"tunnel quiet {quiet_s:.0f} s while the app is open"
         elif int(h.get("errors") or 0):
             es, ereason = "degraded", f"{h['errors']} HTTP error(s), e.g. {h.get('error_example')}"
         elif int(h.get("slow") or 0):
             es, ereason = "degraded", f"HTTP request {fmt_ms(num(h.get('max_ms')))} ({h.get('slowest_path') or '?'})"
+        elif p_max is not None and p_max >= PROBE_SLOW_MS:
+            es, ereason = "degraded", f"server probe took {fmt_ms(p_max)}"
         else:
             es, ereason = "ok", None
-    edges.append(edge("phone", "server", es, elabel, ereason))
+    edges.append(edge("phone", "proxy" if tunnel else "server", es, elabel, ereason))
+    if tunnel:
+        # For app builds that don't know the proxy box (≤175): they'd otherwise draw no phone line.
+        # Newer builds skip phone–server whenever a proxy node is present.
+        edges.append(edge("phone", "server", es, elabel, ereason))
+
+    if tunnel:
+        path = None if vm_reach is None or vm_reach < 0.5 else ("direct" if (vm_direct or 0) >= 0.5 else "relay")
+        # The checker sends no round trip when the ping fails, so an older value may still be the latest.
+        rtt = f"{vm_rtt:.0f} ms" if vm_rtt is not None and path is not None else None
+        if proxy_up is not None and proxy_up < 0.5:
+            ps, preason = "failing", "proxy down on the VM (sing-box not listening)"
+        elif path is None:
+            ps, preason = "failing", "VM didn't answer over Tailscale"
+        elif path == "relay":
+            ps, preason = "degraded", "Mac↔VM relayed through DERP"
+        else:
+            ps, preason = "ok", None
+        nodes.append(node("proxy", "HK proxy", ps, " · ".join(x for x in (path, rtt) if x) or None, preason, {
+            "tailscale_path": path or "unreachable", "rtt_ms": rnd(vm_rtt, 0) if path else None,
+            "proxy_up": None if proxy_up is None else proxy_up >= 0.5,
+            "tunnel_quiet_s": None if quiet_s is None else int(quiet_s)}))
+        if path is None:
+            ts, treason = "failing", "VM didn't answer over Tailscale"
+        elif path == "relay":
+            ts, treason = "degraded", "relayed through DERP"
+        else:
+            ts, treason = "ok", None
+        edges.append(edge("proxy", "server", ts, "tailscale" + (f" · {rtt}" if rtt else ""), treason))
 
     # server
     q = r["req"][0] if r["req"] else {}
