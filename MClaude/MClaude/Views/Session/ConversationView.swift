@@ -2833,6 +2833,9 @@ final class JumpWatch {
     var driftSteps = 0
     var driftStart: Date?
     var driftFrom: [String: Double] = [:]
+    /// Content height change the offset hasn't followed yet, and when it was seen (Ops F-54).
+    var pendingEnd: CGFloat = 0
+    var pendingEndAt: Date?
     var driftFromOffset: CGFloat = 0
     var driftFromEnd: CGFloat = 0
     /// The newest geometry (offset, bottom-anchored offset), for confirming a `moved` 0.3s later.
@@ -2885,7 +2888,22 @@ private struct JumpDetector: ViewModifier {
                 TranscriptProbe.shared.scrollOffset(new.offsetY, contentHeight: new.contentHeight,
                                                     visibleHeight: new.containerHeight)   // telemetry (Ops F-37)
                 let moved = new.offsetY - old.offsetY
-                guard moved != 0 else { return }   // offset stayed put (content changed around it)
+                guard moved != 0 else {
+                    // Offset stayed put while the content changed: SwiftUI can move the offset to
+                    // keep the reader's row a layout pass later. Keep the change (0.5 s) so that
+                    // later step counts as explained (Ops F-54: content +307 pt, then the offset
+                    // +323 pt one pass later, reported as a 323 pt move).
+                    if new.end != old.end {
+                        let now = Date()
+                        if let at = watch.pendingEndAt, now.timeIntervalSince(at) > 0.5 { watch.pendingEnd = 0 }
+                        watch.pendingEnd += new.end - old.end
+                        watch.pendingEndAt = now
+                    }
+                    return
+                }
+                // A content change from the last 0.5 s that the offset hadn't followed yet
+                let pending: CGFloat = watch.pendingEndAt.map { Date().timeIntervalSince($0) <= 0.5 } == true ? watch.pendingEnd : 0
+                watch.pendingEnd = 0; watch.pendingEndAt = nil
                 guard !motion.userMoving,
                       Date().timeIntervalSince(TranscriptProbe.shared.lastAppScrollAt) > 0.8,
                       old.contentHeight > old.containerHeight else {   // not the first layout
@@ -2906,14 +2924,14 @@ private struct JumpDetector: ViewModifier {
                 // leaves less: at the far end, older history loads and height guesses change beyond
                 // the reader, and the offset only follows a clamp (Ops F-48 simulator run: +60 pt
                 // with the content −271 pt was counted as 331 pt).
-                let anchored = moved - (new.end - old.end)
+                let anchored = moved - (new.end - old.end + pending)
                 let unexplained = abs(anchored) < abs(moved) ? anchored : moved
                 guard abs(unexplained) >= 1 else { return }
                 let now = Date()
                 if let start = watch.driftStart, now.timeIntervalSince(start) > Self.window { watch.resetDrift() }
                 if watch.driftStart == nil {
                     watch.driftStart = now; watch.driftFrom = old.dict
-                    watch.driftFromOffset = old.offsetY; watch.driftFromEnd = old.end
+                    watch.driftFromOffset = old.offsetY; watch.driftFromEnd = old.end - pending
                 }
                 watch.drift += unexplained
                 watch.driftSteps += 1
