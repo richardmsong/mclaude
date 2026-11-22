@@ -162,7 +162,7 @@ Richard, 2026-11-12: "I want telemetry to throw whenever it happened" and "We sh
 - **Every app scroll is noted** in the scrolls ring, with its source. That ring is also how the probe tells the app's own scrolls from jumps it didn't ask for.
 - **On a jump:** one `mclaude.rule.broken` record with rule `transcript_jump` and a `kind` attribute (`left_bottom` or `moved`), carrying:
   - the session ID, event count, time since the session was opened, whether it was following, and whether the bottom sentinel is on screen
-  - for `moved`: the total unexplained movement, how long it took and how many steps it took, and the offset, content height, visible height and bottom inset at its start and at the 0.3 s check
+  - for `moved`: the total unexplained movement, how long it took and how many steps it took, and the offset, content height, visible height and bottom inset at its start and at the 0.3 s check; and the row ids on screen 0.1 s before it started (`visible_before`), at the check (`visible_now`), and which of the earlier ones are no longer built (`visible_before_gone`: a reload or a turn end replaced them). That tells a lost anchor row from imperfect anchoring. Ops F-52 (build 171): a reload after coming back to the foreground added the reply while the reader was 1,154 pt up, and the view moved; F-46 had the same shape at a turn end. In both, SwiftUI made up about 78% of the content change.
   - the scroll view's state at that moment (same fields as the blank report)
   - all the ring buffers
   - a screenshot, as for the other probes

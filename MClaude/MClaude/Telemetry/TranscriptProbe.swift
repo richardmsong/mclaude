@@ -179,9 +179,29 @@ final class TranscriptProbe {
         update(key, id: id, instance: instance, source: alive ? "appear" : "gone", visible: geometryVisible[key] ?? false)
     }
 
+    /// The on-screen row ids as they changed (last 20), for jump reports: which rows the reader saw
+    /// just before a move, and whether those rows still exist (Ops F-52).
+    private var onScreenHistory: [(at: Date, ids: Set<String>)] = []
+    private func rowIds(_ keys: Set<String>) -> Set<String> { Set(keys.map { String($0.split(separator: "#").first ?? "") }) }
+
+    /// Rows on screen 0.1 s before `date`, rows on screen now, and which of the earlier ones are
+    /// still built (a row whose id went away when a reload replaced it is not).
+    func visibleRows(before date: Date) -> [String: Any] {
+        let cutoff = date.addingTimeInterval(-0.1)
+        let before = onScreenHistory.last(where: { $0.at <= cutoff })?.ids ?? []
+        let liveIds = rowIds(liveInstances)
+        return ["visible_before": Array(before).sorted(), "visible_now": Array(rowIds(onScreen)).sorted(),
+                "visible_before_gone": Array(before.subtracting(liveIds)).sorted()]
+    }
+
     private func update(_ key: String, id: String, instance: String, source: String, visible: Bool) {
         let wasBlank = onScreen.isEmpty
         if liveInstances.contains(key) && geometryVisible[key] == true { onScreen.insert(key) } else { onScreen.remove(key) }
+        let ids = rowIds(onScreen)
+        if ids != onScreenHistory.last?.ids {
+            onScreenHistory.append((Date(), ids))
+            if onScreenHistory.count > 20 { onScreenHistory.removeFirst() }
+        }
         note(.rows, ["id": id, "inst": instance, "visible": visible, "live": liveInstances.contains(key),
                      "src": source, "set": visibleRowCount])
         if wasBlank != onScreen.isEmpty { evaluateBlank() }

@@ -412,7 +412,8 @@ struct ConversationView: View {
     #if DEBUG
     private func printOffset() {
         let y: CGFloat = TranscriptProbe.transcriptScrollView(viewportWidth: nil)?.contentOffset.y ?? -1
-        let line = "OFFSET y=\(Int(y)) following=\(isNearBottom) events=\(events.count)\n"
+        let rows = TranscriptProbe.shared.visibleRows(before: Date())
+        let line = "OFFSET y=\(Int(y)) following=\(isNearBottom) rows=\(rows)\n"
         FileHandle.standardError.write(Data(line.utf8))
     }
     #endif
@@ -2923,6 +2924,7 @@ private struct JumpDetector: ViewModifier {
                 let seconds = now.timeIntervalSince(watch.driftStart ?? now)
                 let steps = watch.driftSteps, from = watch.driftFrom
                 let fromOffset = watch.driftFromOffset, fromEnd = watch.driftFromEnd
+                let rowsAt = watch.driftStart ?? now
                 watch.confirm = Task { @MainActor in
                     defer { watch.confirm = nil }
                     try? await Task.sleep(for: .milliseconds(300))
@@ -2939,10 +2941,12 @@ private struct JumpDetector: ViewModifier {
                         TranscriptProbe.shared.note(.scrolls, ["source": "moved_to_bottom", "moved_pt": Double(lasting)])   // telemetry
                         return
                     }
+                    var details: [String: Any] = ["moved_pt": Double(lasting), "duration_s": seconds,
+                                                  "steps": steps, "phase": motion.phase,
+                                                  "start": from, "now": watch.latest]
+                    for (k, v) in TranscriptProbe.shared.visibleRows(before: rowsAt) { details[k] = v }   // Ops F-52
                     TranscriptProbe.shared.reportJump(kind: "moved", following: following(), sentinelVisible: sentinelVisible(),
-                                                      details: ["moved_pt": Double(lasting), "duration_s": seconds,
-                                                                "steps": steps, "phase": motion.phase,
-                                                                "start": from, "now": watch.latest])
+                                                      details: details)
                 }
                 watch.resetDrift()
             }

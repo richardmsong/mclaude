@@ -2,6 +2,17 @@ import XCTest
 @testable import mclaude_server
 
 final class JSONLParserTests: XCTestCase {
+    /// Queued-message ids are stable across processes (Ops F-52): FNV-1a, not String.hashValue.
+    func testQueueOperationIdIsStable() {
+        let json: [String: Any] = ["type": "queue-operation", "operation": "enqueue", "content": "hello there"]
+        let a = JSONLParser.parseQueueOperation(json: json, timestamp: "2026-11-22T09:00:00Z")
+        let b = JSONLParser.parseQueueOperation(json: json, timestamp: "2026-11-22T09:00:00Z")
+        XCTAssertEqual(a?.uuid, b?.uuid)
+        XCTAssertEqual(a?.uuid, "q-" + JSONLParser.stableHash("2026-11-22T09:00:00Z-hello there"))
+        XCTAssertEqual(JSONLParser.stableHash(""), "cbf29ce484222325")   // FNV-1a offset basis
+        XCTAssertEqual(JSONLParser.stableHash("a"), "af63dc4c8601ec8c")   // FNV-1a 64 test vector
+    }
+
 
     // MARK: - User events
 
