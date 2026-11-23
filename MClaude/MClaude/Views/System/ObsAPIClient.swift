@@ -79,6 +79,18 @@ enum ObsJSON: Decodable, Equatable {
         }
     }
 
+    /// A node's or edge's `details` as label–value rows, sorted by key. Nested objects are
+    /// flattened one level; a non-empty list (e.g. `slow_routes`) gives one row per item.
+    static func detailRows(_ details: [String: ObsJSON]) -> [(String, String)] {
+        details.sorted { $0.key < $1.key }.flatMap { k, v -> [(String, String)] in
+            if case .array(let a) = v, !a.isEmpty {
+                let name = humanize(k)
+                return v.summaryRows().map { ("\(name) \($0.0)", $0.1) }
+            }
+            return ObsJSON.object([k: v]).summaryRows()
+        }
+    }
+
     /// `display`, with long nested values cut short and empty lists shown as "none".
     var cellText: String {
         if case .array(let a) = self, a.isEmpty { return "none" }
@@ -129,7 +141,7 @@ enum ObsJSON: Decodable, Equatable {
     /// Turns `cpu_pct` into "CPU %", `memory_mb` into "Memory MB", `ws_clients` into "WS clients".
     static func humanize(_ key: String) -> String {
         let key = key.hasPrefix("mclaude.") ? String(key.dropFirst(8)) : key
-        let upper: Set = ["cpu", "ws", "id", "http", "api", "pid", "url", "mb", "gb", "kb", "p50", "p95", "p99"]
+        let upper: Set = ["cpu", "ws", "id", "http", "api", "pid", "url", "mb", "gb", "kb", "p50", "p95", "p99", "rtt", "hk", "vpn", "utc"]
         let words = key.split(whereSeparator: { $0 == "_" || $0 == "." }).map { w -> String in
             let s = String(w)
             if s == "pct" { return "%" }
@@ -150,11 +162,39 @@ struct ObsNode: Decodable, Identifiable, Equatable {
     let details: [String: ObsJSON]?
 }
 
+/// A connection between two nodes. Only `from` and `to` are required: older API responses have no
+/// `reason` or `details`, and a missing state reads as `nodata`.
 struct ObsEdge: Decodable, Equatable {
     let from: String
     let to: String
     let state: ObsState
     let label: String?
+    let reason: String?
+    let details: [String: ObsJSON]?
+
+    init(from: String, to: String, state: ObsState, label: String?, reason: String?, details: [String: ObsJSON]?) {
+        self.from = from
+        self.to = to
+        self.state = state
+        self.label = label
+        self.reason = reason
+        self.details = details
+    }
+
+    enum CodingKeys: String, CodingKey { case from, to, state, label, reason, details }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        from = try c.decode(String.self, forKey: .from)
+        to = try c.decode(String.self, forKey: .to)
+        state = (try? c.decode(ObsState.self, forKey: .state)) ?? .nodata
+        label = try? c.decode(String.self, forKey: .label)
+        reason = try? c.decode(String.self, forKey: .reason)
+        details = try? c.decode([String: ObsJSON].self, forKey: .details)
+    }
+
+    /// Whether this edge joins `a` and `b`, in either direction.
+    func joins(_ a: String, _ b: String) -> Bool { (from == a && to == b) || (from == b && to == a) }
 }
 
 struct ObsEvent: Decodable, Equatable, Identifiable {
@@ -168,6 +208,8 @@ struct ObsEvent: Decodable, Equatable, Identifiable {
 
     var id: String { "\(t)-\(kind)-\(rule ?? label ?? "")-\(traceId ?? "")-\(node ?? "")" }
     var isRule: Bool { kind == "rule" }
+    /// A confirmed tunnel freeze (node `proxy`, label like "tunnel froze 2 min").
+    var isFreeze: Bool { kind == "freeze" }
     var title: String { isRule ? (rule ?? "rule break") : (label ?? kind.replacingOccurrences(of: "_", with: " ")) }
 
     enum CodingKeys: String, CodingKey { case t, kind, rule, traceId = "trace_id", node, label }
@@ -289,7 +331,14 @@ struct ObsAPIClient {
 
     /// The map now (`at` nil) or at a past moment.
     func map(at: Date? = nil) async throws -> ObsMap {
-        try await get("api/map", at.map { [URLQueryItem(name: "at", value: String(Int($0.timeIntervalSince1970.rounded(.up))))] } ?? [])
+        var query = [Self.tzOffset]
+        if let at { query.append(URLQueryItem(name: "at", value: String(Int(at.timeIntervalSince1970.rounded(.up))))) }
+        return try await get("api/map", query)
+    }
+
+    /// The phone's UTC offset in minutes, so the API writes times in details in local time.
+    private static var tzOffset: URLQueryItem {
+        URLQueryItem(name: "tz_offset", value: String(TimeZone.current.secondsFromGMT() / 60))
     }
 
     func timeline(from: Date, to: Date, bins: Int = 96) async throws -> ObsTimeline {

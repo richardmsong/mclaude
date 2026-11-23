@@ -1,9 +1,37 @@
 import SwiftUI
 
 /// A node of the system map: its state, value and reason, and its `details` as label–value rows
-/// (docs/plan-observability.md → Map screen → Tapping a box). Follows the live map while open.
+/// (docs/plan-observability.md → Map screen → Tapping a card). Follows the live map while open.
 struct NodeDetailSheet: View {
     let node: ObsNode
+
+    var body: some View {
+        ObsDetailSheet(title: node.label, state: node.state, value: node.value,
+                       reason: node.reason, details: node.details)
+    }
+}
+
+/// A connection of the system map: from → to, state, label, reason, and its `details` as
+/// label–value rows, a list such as `slow_routes` one row per item (docs/plan-observability.md →
+/// Map screen → Tapping a track segment). Follows the live map while open.
+struct EdgeDetailSheet: View {
+    let edge: ObsEdge
+    let fromLabel: String
+    let toLabel: String
+
+    var body: some View {
+        ObsDetailSheet(title: "\(fromLabel) → \(toLabel)", state: edge.state, value: edge.label,
+                       reason: edge.reason, details: edge.details)
+    }
+}
+
+/// The shared look of the node and edge sheets: a state card, then a Details card.
+private struct ObsDetailSheet: View {
+    let title: String
+    let state: ObsState
+    let value: String?
+    let reason: String?
+    let details: [String: ObsJSON]?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -12,17 +40,17 @@ struct NodeDetailSheet: View {
                 VStack(alignment: .leading, spacing: 14) {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
-                            Circle().fill(node.stateColor).frame(width: 9, height: 9)
-                            Text(node.stateWord)
+                            Circle().fill(state.color).frame(width: 9, height: 9)
+                            Text(state.word)
                                 .font(.system(size: 22, design: .serif))
-                                .foregroundStyle(node.stateColor)
+                                .foregroundStyle(state.color)
                         }
-                        if let value = node.value, !value.isEmpty {
+                        if let value, !value.isEmpty {
                             Text(value)
                                 .font(.claudeMono(13))
                                 .foregroundStyle(Theme.textSecondary)
                         }
-                        if let reason = node.reason, !reason.isEmpty {
+                        if let reason, !reason.isEmpty {
                             Text(reason)
                                 .font(.claudeUI)
                                 .foregroundStyle(Theme.textPrimary)
@@ -33,15 +61,14 @@ struct NodeDetailSheet: View {
                     .claudeCard(padding: 14)
                     .accessibilityElement(children: .combine)
 
-                    if let details = node.details, !details.isEmpty {
-                        LabelValueCard(title: "Details", rows: details.sorted { $0.key < $1.key }
-                            .map { (ObsJSON.humanize($0.key), $0.value.display) })
+                    if let details, !details.isEmpty {
+                        LabelValueCard(title: "Details", rows: ObsJSON.detailRows(details))
                     }
                 }
                 .padding(16)
             }
             .background(Theme.bgPage)
-            .navigationTitle(node.label)
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
