@@ -257,21 +257,24 @@ Richard, 2026-11-08: "implement the system map/visual obs layer", covering phone
   - resource attribute `mclaude.session_id`
   - trace propagation into tool subprocesses
 - **Mac** (`service.name` = `mac-host`): a native OpenTelemetry Collector (contrib, the official release binary, checksum-verified), run as launchd service `com.mclaude.otel-host`. Every 10 s it reports host CPU utilization, memory usage and utilization, load, free space on the data volume (`/System/Volumes/Data`), plus per-process CPU and memory for mclaude-server and the Claude processes, to the Docker collector on localhost. A second launchd job, `com.mclaude.swap-gauge`, reads `sysctl vm.swapusage` every 30 s and sends `mclaude.host.swap.used` and `mclaude.host.swap.total` (bytes) as `mac-host` gauges: macOS keeps swap files on the same APFS space, so swap growth is what took free space down to 3 GB (Ops F-24), and the collector's paging scraper reports zeros on macOS.
-- **Tunnel** (`service.name` = `wg-home-catcher`): the Mac-side checker for the China-trip tunnel (MClaude traffic: phone → WireGuard inside the Hong Kong proxy → the `hk-proxy` VM → Tailscale → Mac), launchd job `com.mclaude.wg-catcher`. Its code lives with the proxy setup, outside this repo (`~/work/me/automation/hk-proxy`). Nothing runs on the VM for it. Every 15 s it sends gauges:
+- **Tunnel** (`service.name` = `wg-home-catcher`): the Mac-side checker for the China-trip tunnel (MClaude traffic: phone → WireGuard inside the Hong Kong proxy → the `hk-proxy` VM → Tailscale → Mac), launchd job `com.mclaude.wg-catcher`. Its code lives with the proxy setup, outside this repo (`~/work/me/automation/hk-proxy`). On the VM, sing-box's built-in status API (the Clash API) listens on 127.0.0.1:9090 only, with a secret that never leaves the VM. The checker reads it over SSH, and nothing on the VM logs the phone's traffic for it. Every 15 s it sends gauges:
   - `mclaude.tunnel.active`: 1 if hk-proxy's Tailscale receive counter on the Mac moved in the last 10 minutes (the phone's tunnel is in use), else 0
   - `mclaude.tunnel.quiet_s`: seconds since that counter last moved (the phone's WireGuard keepalive moves it every 25 s while the tunnel is alive)
   - `mclaude.tunnel.vm_reachable`: 1 if `tailscale ping` to hk-proxy answered, else 0
   - `mclaude.tunnel.vm_direct`: 1 if that ping went direct, 0 if it was relayed (DERP)
   - `mclaude.tunnel.vm_rtt_ms`: the ping's round trip (not sent when it didn't answer)
   - `mclaude.tunnel.vm_proxy_up`: 1 if the proxy on the VM is up (sing-box active and listening on 443 TCP and UDP and 52814), else 0. It's checked over SSH (read-only) every 60 s, and the last result is sent with every batch.
+  - `mclaude.tunnel.carrier`: which proxy protocol carries the tunnel: 1 Hysteria2, 2 Reality, 3 AnyTLS, 0 unknown. It's the inbound type of the VM's connection to the Mac's WireGuard port (100.90.85.91:51820) in the status API, read with the proxy-up check.
 
   It also sends `mclaude.tunnel.quiet` and `mclaude.tunnel.recovered` log records when the counter stops for 75 s and starts again (Richard, 2026-11-22: "update the system map to the current architecture").
+
+  A freeze can't be seen from the Mac while it lasts: the phone's probes and vitals ride the tunnel too. So after every quiet spell of 60 s or more, the checker waits 90 s for the phone's outbox to upload, then looks for the phone's failed probes in the spell. Probes over 10 s are ignored: they were suspended mid-request by a lock, not failed. If any failed, it sends a `mclaude.tunnel.freeze` log record with `failed_probes`, `stuck_s` (from the first failure to the next `ok`), `first_failure_t` (unix seconds), `quiet_s` and the snapshot file it wrote.
 
 ### Obs API
 
 A small read-only service in the `mclaude-obs` stack (port 4320, all interfaces, reached as `http://<server host>:4320`). It runs fixed queries against ClickHouse and returns JSON. The phone never sends SQL.
 
-- `GET /api/map?at=<unix seconds>&window=<seconds, default 60>` returns the state at that moment, looking back `window` seconds:
+- `GET /api/map?at=<unix seconds>&window=<seconds, default 60>&tz_offset=<minutes>` returns the state at that moment, looking back `window` seconds. The app sends its UTC offset as `tz_offset` so that times written into `details` (such as the last freeze) are in the phone's local time. Without it they're in UTC, marked "UTC".
   ```json
   {"at": 1794150000, "live": true,
    "nodes": [{"id": "phone", "label": "Phone", "state": "ok", "value": "mem 182 MB",
@@ -282,7 +285,9 @@ A small read-only service in the `mclaude-obs` stack (port 4320, all interfaces,
   - Nodes: `phone`, `server`, `claude`, `bedrock`, `mac`, `obs`, plus `proxy` (label "HK proxy") while the tunnel is in use: the latest `mclaude.tunnel.active` in the window is 1.
   - Edges: `phone`–`server`, `server`–`claude`, `claude`–`bedrock`. While the tunnel is in use, `phone`–`proxy` and `proxy`–`server` take the place of `phone`–`server`. The response still carries a `phone`–`server` edge then, with the same state and label as `phone`–`proxy`, for app builds that don't know the proxy box; the app doesn't draw it while there's a `proxy` node.
   - `state` is `ok`, `degraded`, `failing` or `nodata`. `reason` says why when it's not `ok`.
-- `GET /api/timeline?from=<unix>&to=<unix>&bins=<n, default 96>` returns, for each bin, the worst state of any node, plus pins:
+  - Edges, like nodes, carry `details` (label–value data for the line's sheet). The phone's edge has, for example, `{"websocket": "up", "protocol": "hy2", "probe_median_ms": 280, "probes": 2, "phone_hk_ms": 80, "slow_routes": [{"route": "/sessions", "count": 3, "median_ms": 3200, "usual_ms": 900}]}`.
+  - `events` include `freeze` events (node `proxy`, label like "tunnel froze 2 min"), placed at the freeze's first failed probe.
+- `GET /api/timeline?from=<unix>&to=<unix>&bins=<n, default 96>` returns, for each bin, the worst state of any node, plus pins (rule breaks, and `freeze` pins for confirmed tunnel freezes, with a label):
   ```json
   {"bins": [{"t": 1794146400, "state": "ok"}],
    "pins": [{"t": 1794149990, "kind": "rule", "rule": "transcript_misaligned", "trace_id": "…"}]}
@@ -296,69 +301,61 @@ Box colors come **only from reliability signals**: errors, latency, stalls, down
 
 | Node | No data | Failing | Degraded | Value shown |
 |---|---|---|---|---|
-| phone | no vitals in the window (backgrounded or offline) | a stall ≥1 s, or a rule break | a stall ≥250 ms | memory |
-| phone–server, or phone–proxy while the tunnel is in use | phone has no data | phone's WebSocket disconnected; a server probe that didn't return `ok`; or the tunnel quiet for ≥75 s while the phone has vitals (the app is open, so its keepalives should be flowing) | an HTTP span ≥2 s or an HTTP error, or a probe ≥2 s | WebSocket state and median probe time (median request time when there are no probes) |
-| proxy | no tunnel gauges in the window | the proxy is down on the VM, or the VM didn't answer over Tailscale | Mac↔VM relayed through DERP | path and round trip, e.g. "direct · 204 ms" |
-| proxy–server | no tunnel gauges in the window | the VM didn't answer over Tailscale | relayed through DERP | "tailscale · " and the round trip |
+| phone | no vitals in the window (backgrounded or offline) | a stall ≥1 s, or a rule break | a stall ≥250 ms | network (from the latest probe: "Wi-Fi", "Cellular", …) and build; memory and CPU are in its details |
+| phone–server, or phone–proxy while the tunnel is in use | phone has no data | phone's WebSocket disconnected; a server probe that didn't return `ok`; or the tunnel quiet for ≥75 s while the phone has vitals (the app is open, so its keepalives should be flowing) | a request slow **for its route**: ≥3× the route's usual time (its median over the 24 h before the window) and ≥2 s; an HTTP error; or a probe ≥2 s | the tunnel's protocol while it's in use ("hy2", "reality") or "ws", and the median probe time (median request time when there are no probes). Details: WebSocket state, probes, protocol, the estimated phone↔HK round trip (median probe on a reused connection minus the Mac↔VM round trip), and the slow routes with their median and usual times. |
+| proxy | no tunnel gauges in the window | the proxy is down on the VM, or the VM didn't answer over Tailscale | Mac↔VM relayed through DERP | path and round trip, e.g. "direct · 204 ms". Details: protocol, phone↔HK estimate, Tailscale path and round trip, proxy up, seconds quiet, freezes in the last 24 h, the last freeze (when, how long stuck) and its snapshot file. |
+| proxy–server | no tunnel gauges in the window | the VM didn't answer over Tailscale | relayed through DERP | "tailscale · " and the round trip. Details: path and round trip. |
 | server | no `up` heartbeat in the window | a 5xx response | a request ≥5 s, not counting input requests | sessions and WebSocket clients |
 | claude | server has no data | a process restarting | an API error event | processes running, and turns running |
 | bedrock | no model request in the window (shown as "idle", not grey) | model request errors | median model request ≥2 min (long generations are normal; only a median that suggests stuck requests counts) | median model request time, tokens per minute |
 | mac | no host metrics in the window | data-volume free space < 5 GB | free space < 15 GB, CPU ≥85% or memory ≥90% | CPU % and GB free |
 | obs | — (the API answered) | ingest lag ≥120 s | ingest lag ≥30 s | ingest lag |
 
-Missing data is never drawn as healthy: `nodata` is grey with the words "no data". The timeline's bins don't use the probe or the tunnel.
+Missing data is never drawn as healthy: `nodata` is grey with the words "no data". A timeline bin is also `failing` when one of the phone's probes failed in it (probes over 10 s, suspended by a lock, don't count) or a confirmed tunnel freeze started in it.
 
 ### Map screen (iOS)
 
 - **Entry:** a **System** row (`point.3.connected.trianglepath.dotted`) in the drawer, directly above Usage. Tapping it closes the drawer and opens the map full screen, with a Done button. The row has a small red dot when any node is `failing` in the latest Live poll.
-- **Layout:**
+- **Layout: a vertical journey** (Richard, 2026-11-23: "why are the boxes organized that way? Also more pictures"). Top to bottom in the order a message travels, drawn like a subway line: a vertical track down the left with a stop (●) for each hop, each piece's card to the right of its stop, and each connection's label on the track between two stops. Server, Claude and Obs run on the Mac, so they sit inside a **Mac · Toronto** panel, whose header is the Mac's own box (CPU, free space). Obs has a card in the panel but no stop, because messages don't pass through it.
   ```
-  ┌─────────────────────────────────┐
-  │ Done        System       ● Live │
-  │   ┌───────┐   ws·38ms ┌──────┐  │
-  │   │ Phone │━━━━━━━━━━━│Server│  │
-  │   │  ok   │           │  ok  │  │
-  │   └───────┘           └──┬───┘  │
-  │   ┌───────┐           ┌──┴───┐  │
-  │   │  Mac  │           │Claude│  │
-  │   │cpu 41%│           │ 6 up │  │
-  │   └───────┘           └──┬───┘  │
-  │   ┌───────┐           ┌──┴────┐ │
-  │   │  Obs  │           │Bedrock│ │
-  │   │lag 2s │           │ 1.2 s │ │
-  │   └───────┘           └───────┘ │
-  │ ── At 14:02 ─────────────────── │
-  │ ▲ transcript_misaligned · Phone │
-  │ ▁▂▁▁▅█▂▁▁▁▲▁▁▁▁▂▁▁▁▁▁▁▁▁▁▁▁│    │
-  │ 12:00        13:00       14:00  │
-  └─────────────────────────────────┘
+  ┌──────────────────────────────────────┐
+  │ Done          System          ● Live │
+  │ ● ┌ 📱 Phone ──────────────── ● ok ┐ │
+  │ │ └ Cellular · build 177 ─────────┘ │
+  │ │   hy2 · 280 ms                    │
+  │ ● ┌ 🌐 HK proxy ───────────── ● ok ┐ │
+  │ │ └ Hong Kong · direct · 201 ms ──┘ │
+  │ │   tailscale · 201 ms              │
+  │ ┌ 🖥 Mac · Toronto  ● ok · cpu 50% · 21 GB ┐
+  │ │ ● ┌ ▣ Server ─────────── ● ok ┐ │ │
+  │ │ │ └ 23 sessions · 91 ws ──────┘ │ │
+  │ │ │   idle                        │ │
+  │ │ ● ┌ ✳ Claude ─────────── ● ok ┐ │ │
+  │ │ │ └ 23 up · 2 turns ──────────┘ │ │
+  │ │ │   ┌ ▥ Obs ──── ● ok · lag 2 s┐│ │
+  │ └─┼───────────────────────────────┘ │
+  │   │ 9.4 s                           │
+  │   ● ┌ ☁ Bedrock · AWS ──── ● ok ┐   │
+  │     └ 9.4 s ─────────────────────┘   │
+  │ ── At 14:02 ──────────────────────── │
+  │ ▲ transcript_misaligned · Phone      │
+  │ ▁▂▁▁▅█▂▁▁▁▲▁▁▁▁▂▁▁▁▁▁▁▁▁▁▁▁│         │
+  │ 12:00          13:00         14:00   │
+  └──────────────────────────────────────┘
   ```
-- **Boxes** show the label, a state word ("ok", "degraded", "failing", "no data") and the value. Colors: green ok, amber degraded, red failing, grey no data. The word is always shown, so meaning never depends on color alone.
-- **While the tunnel is in use** the map has an HK proxy box in Server's place at the top right, and Server, Claude and Bedrock move down a row:
-  ```
-  │   ┌───────┐ ws·210ms ┌────────┐ │
-  │   │ Phone │━━━━━━━━━━│HK proxy│ │
-  │   │  ok   │          │direct… │ │
-  │   └───────┘          └───┬────┘ │
-  │   ┌───────┐  tailscale·┌─┴────┐ │
-  │   │  Mac  │     204 ms │Server│ │
-  │   └───────┘            └──┬───┘ │
-  │   ┌───────┐            ┌──┴───┐ │
-  │   │  Obs  │            │Claude│ │
-  │   └───────┘            └──┬───┘ │
-  │                        ┌──┴────┐│
-  │                        │Bedrock││
-  │                        └───────┘│
-  ```
-  When the API returns no `proxy` node, the board is the three-row layout above.
-- **Lines** are colored the same way, labelled with the edge label. The Mac and Obs boxes have no lines.
+  - **Without the tunnel** (no `proxy` node), the HK proxy stop is left out and the track goes straight from Phone to the Mac panel, labelled by `phone`–`server`. With it, `phone`–`server` (kept for older builds) isn't drawn.
+  - **Icons** are SF Symbols, tinted with the state color: Phone `iphone`, HK proxy `globe.asia.australia`, Mac `desktopcomputer`, Server `server.rack`, Claude `sparkle`, Obs `chart.xyaxis.line`, Bedrock `cloud`.
+  - **Places** are fixed text in the app: "Hong Kong" after HK proxy's value, "Toronto" in the Mac panel title, "AWS" after Bedrock. The phone's network comes from its value.
+  - The board and the events strip scroll together. The scrubber stays pinned at the bottom.
+- **Cards** show the icon, the label, a state dot and word ("ok", "degraded", "failing", "no data"), and the value on a second line. Colors: green ok, amber degraded, red failing, grey no data. The word is always shown, so meaning never depends on color alone.
+- **The track** between two stops is colored by that edge's state, dashed when it's `nodata`, and labelled with the edge label. When the edge isn't `ok`, its reason is shown under the label in small text (up to two lines). Each stop's dot has its node's color.
+- **Tapping a card** opens the node's detail sheet. **Tapping a track segment** (its label area) opens the edge's sheet: from → to, state, label, reason, and its `details` as label–value rows (a list such as `slow_routes` shows one row per item).
 - **Events strip:** the `events` of the selected moment, newest first. Tapping a rule event opens its finding sheet.
 - **Scrubber:** the timeline bins for the last 24 hours, each colored by its worst state, with ▲ pins for rule breaks.
   - Dragging selects a moment, and the map and events update to it. **● Live** returns to now.
   - The map follows the finger while it drags. You don't have to lift to see a moment, so sliding over a ▲ pin shows that rule break's event and node states right away. One request runs at a time, and each answer is shown as soon as it arrives. The "At hh:mm" header names the moment on screen, which can trail the finger for a moment. The moment under the finger when it stops is always the last one fetched.
   - Answers for scrubbed moments are cached until Live is turned back on, so dragging back over a moment shows it instantly.
   - While Live, the map polls every 3 s, and the timeline every 60 s.
-- **Tapping a box** opens a detail sheet with the node's `details` as label–value rows, plus its `reason`.
 - **Finding sheet:** rule, time and node, the screenshot (if any), and the record's JSON summarized as label–value rows, with the raw JSON in a collapsed section.
   - **Show in Ops** (Richard, 2026-11-10: "I still want the card for details of finding … just create a button to take me to the ops session"): a button under the header, shown once the record's trace ID is found in the trace IDs of a delivered finding (`GET /api/findings`, fetched when the map opens and with each timeline poll, and fetched again when the sheet opens if the trace isn't in it yet) and there's an Ops session in the session list. Held findings, rule breaks with no finding, and no Ops session show no button.
   - Tapping it closes the sheet and the map and opens the Ops session: the one named "Ops", preferring one working in `~/work/mclaude-v1`, then the oldest, the same pick the dispatcher makes. The conversation scrolls so the card that delivered the finding is at the top, rings it in clay for about a second, and stops following the bottom. If the card isn't loaded yet, older history loads page by page until it's found or the start is reached. If it's not in the transcript at all (still waiting in the queue, or from before the transcript was cleared), the conversation stays at the bottom, where the queue group is.
