@@ -186,7 +186,14 @@ struct RootView: View {
         .sheet(isPresented: $showSettings) {
             SettingsView()
         }
-        .onAppear { appState.connectWebSocket() }
+        .onAppear {
+            appState.connectWebSocket()
+            #if DEBUG
+            // Simulator validation: `defaults write com.rsong.mclaude.app MClaudeOpenSystemMap -bool YES`
+            // opens the System map on launch.
+            if UserDefaults.standard.bool(forKey: "MClaudeOpenSystemMap") { showSystem = true }
+            #endif
+        }
         .onChange(of: appState.openSessionRequest) { _, requested in
             // A push notification was tapped: show that session
             guard let requested else { return }

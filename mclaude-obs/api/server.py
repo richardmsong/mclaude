@@ -31,7 +31,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CH_URL = os.environ.get("CLICKHOUSE_URL", "http://clickhouse:8123")
@@ -213,7 +213,7 @@ MAP_METRICS = [
     "process.cpu.utilization", "process.memory.usage",
     "system.filesystem.usage",
     "mclaude.tunnel.active", "mclaude.tunnel.quiet_s", "mclaude.tunnel.vm_reachable", "mclaude.tunnel.vm_direct",
-    "mclaude.tunnel.vm_rtt_ms", "mclaude.tunnel.vm_proxy_up",
+    "mclaude.tunnel.vm_rtt_ms", "mclaude.tunnel.vm_proxy_up", "mclaude.tunnel.carrier",
 ]
 # Tunnel quiet this long while the app is open (vitals present) means it froze: the phone's
 # WireGuard keepalive moves hk-proxy's receive counter every 25 s.
@@ -237,38 +237,55 @@ ORDER BY t DESC
 LIMIT 500
 """
 
-# Phone HTTP client spans ("HTTP <method>").
-Q_PHONE_HTTP = f"""
-SELECT count() AS n,
-       quantileExact(0.5)(Duration) / 1e6 AS median_ms,
-       max(Duration) / 1e6 AS max_ms,
-       countIf(Duration >= {{slow_ns:UInt64}}) AS slow,
-       countIf(status >= 400 OR StatusCode = 'Error') AS errors,
-       argMax(path, Duration) AS slowest_path,
-       anyIf(concat(SpanName, ' ', path, ' -> ', toString(status)), status >= 400 OR StatusCode = 'Error') AS error_example
-FROM (
-    SELECT Duration, StatusCode, SpanName,
-           toInt32OrZero(SpanAttributes['http.response.status_code']) AS status,
-           coalesce(nullIf(SpanAttributes['url.template'], ''), nullIf(SpanAttributes['http.route'], ''),
-                    nullIf(SpanAttributes['url.path'], ''), '') AS path
-    FROM otel_traces
-    WHERE {window_cond('Timestamp')} AND ServiceName IN {{svcs:Array(String)}} AND {LIVE_COND} AND startsWith(SpanName, 'HTTP ')
-)
-"""
 
 # Phone -> server health probes (mclaude.net.probe log records).
+# Probes longer than PROBE_SUSPENDED_MS were suspended mid-request by a lock (the app's clock kept
+# running), not slow or failed, so they're left out.
+PROBE_SUSPENDED_MS = 10000
 Q_PROBE = f"""
 SELECT count() AS n,
        countIf(outcome != 'ok') AS failed,
        anyIf(outcome, outcome != 'ok') AS fail_outcome,
        quantileExact(0.5)(ms) AS median_ms,
-       max(ms) AS max_ms
+       quantileExactIf(0.5)(ms, reused = 'true') AS median_reused_ms,
+       countIf(reused = 'true') AS n_reused,
+       max(ms) AS max_ms,
+       argMax(iface, ts) AS iface,
+       argMax(vpn, ts) AS vpn,
+       argMax(build, ts) AS build
 FROM (
-    SELECT LogAttributes['outcome'] AS outcome, toFloat64OrZero(LogAttributes['duration_ms']) AS ms
+    SELECT LogAttributes['outcome'] AS outcome, toFloat64OrZero(LogAttributes['duration_ms']) AS ms,
+           LogAttributes['reused'] AS reused, LogAttributes['mclaude.net.interface'] AS iface,
+           LogAttributes['mclaude.net.vpn'] AS vpn, ResourceAttributes['mclaude.build'] AS build, Timestamp AS ts
     FROM otel_logs
     WHERE {window_cond('Timestamp')} AND ServiceName IN {{svcs:Array(String)}} AND {LIVE_COND} AND EventName = 'mclaude.net.probe'
 )
+WHERE ms <= {PROBE_SUSPENDED_MS}
 """
+
+# The phone's HTTP client spans one by one (the window is short), judged per route in Python.
+_PHONE_SPAN_INNER = f"""
+    SELECT coalesce(nullIf(SpanAttributes['url.template'], ''), nullIf(SpanAttributes['http.route'], ''),
+                    nullIf(SpanAttributes['url.path'], ''), '') AS path,
+           Duration / 1e6 AS ms, toInt32OrZero(SpanAttributes['http.response.status_code']) AS status, StatusCode
+    FROM otel_traces
+    WHERE {window_cond('Timestamp')} AND ServiceName IN {{svcs:Array(String)}} AND {LIVE_COND} AND startsWith(SpanName, 'HTTP ')
+"""
+Q_PHONE_SPANS = f"SELECT path, ms, status, StatusCode FROM ({_PHONE_SPAN_INNER}) LIMIT 2000"
+# Each route's usual time: its median over the 24 h before the window.
+Q_ROUTE_USUAL = f"SELECT path, quantileExact(0.5)(ms) AS usual_ms, count() AS n FROM ({_PHONE_SPAN_INNER}) GROUP BY path"
+ROUTE_SLOW_FACTOR = 3
+
+# Confirmed tunnel freezes (the checker writes them after recovery, placed by first_failure_t).
+Q_FREEZES = f"""
+SELECT toInt64OrZero(LogAttributes['first_failure_t']) AS ft, toInt64OrZero(LogAttributes['stuck_s']) AS stuck,
+       toInt64OrZero(LogAttributes['failed_probes']) AS failed, LogAttributes['snapshot'] AS snapshot
+FROM otel_logs
+WHERE {window_cond('Timestamp')} AND ServiceName IN {{svcs:Array(String)}} AND {LIVE_COND}
+      AND LogAttributes['event.name'] = 'mclaude.tunnel.freeze'
+ORDER BY ft
+"""
+CARRIER_NAMES = {1: "hy2", 2: "reality", 3: "anytls"}
 
 # mclaude-server request spans (server kind).
 Q_SERVER_REQ = f"""
@@ -380,6 +397,14 @@ SELECT bin, sum(n) AS n, sum(up) AS up FROM (
 GROUP BY bin
 """
 
+Q_TL_PROBE_FAIL = f"""
+SELECT {BIN.format(col='Timestamp')} AS bin, count() AS n
+FROM otel_logs
+WHERE {window_cond('Timestamp')} AND ServiceName IN {{phone:Array(String)}} AND {LIVE_COND} AND EventName = 'mclaude.net.probe'
+      AND LogAttributes['outcome'] != 'ok' AND toFloat64OrZero(LogAttributes['duration_ms']) <= {PROBE_SUSPENDED_MS}
+GROUP BY bin
+"""
+
 Q_PINS = f"""
 SELECT toUnixTimestamp64Milli(Timestamp) AS t, LogAttributes['rule'] AS rule, TraceId AS trace_id
 FROM otel_logs
@@ -430,14 +455,18 @@ def fmt_ms(ms):
     return f"{ms / 1000:.1f} s" if ms >= 1000 else f"{ms:.0f} ms"
 
 
+def fmt_dur(s):
+    return f"{s} s" if s < 90 else f"{round(s / 60)} min"
+
+
 def node(id_, label, state, value, reason, details):
     return {"id": id_, "label": label, "state": state, "value": value,
             "reason": None if state == "ok" else (reason or "no data"), "details": details}
 
 
-def edge(frm, to, state, label, reason=None):
+def edge(frm, to, state, label, reason=None, details=None):
     return {"from": frm, "to": to, "state": state, "label": label,
-            "reason": None if state == "ok" else (reason or "no data")}
+            "reason": None if state == "ok" else (reason or "no data"), "details": details or {}}
 
 
 class Metrics:
@@ -480,6 +509,9 @@ def api_map(qs):
     now = time.time()
     at = qnum(qs, "at", now, lo=0, hi=now + 86400)
     window = qnum(qs, "window", 60, lo=1, hi=86400)
+    # The app sends its UTC offset (minutes) so times in details read in the phone's local time.
+    tzo = qs.get("tz_offset", [None])[0]
+    tz = timezone(timedelta(minutes=int(qnum(qs, "tz_offset", 0, lo=-840, hi=840)))) if tzo is not None else None
     live = abs(now - at) <= LIVE_TOLERANCE_S
     t1 = int(at * 1000)
     t0 = int((at - window) * 1000)
@@ -490,8 +522,10 @@ def api_map(qs):
     r = run_all({
         "metrics": (Q_METRICS, {"p0": p0, "t1": t1, "svcs": ALL_SERVICES + TUNNEL, "metrics": MAP_METRICS}),
         "probe": (Q_PROBE, {**w, "svcs": PHONE}),
+        "spans": (Q_PHONE_SPANS, {**w, "svcs": PHONE}),
+        "usual": (Q_ROUTE_USUAL, {"t0": t0 - 86_400_000, "t1": t0, "svcs": PHONE}),
+        "freezes": (Q_FREEZES, {"t0": t1 - 86_400_000, "t1": t1 + 3_600_000, "svcs": TUNNEL}),
         "events": (Q_EVENTS, {**w, "svcs": ALL_SERVICES, "events": MAP_EVENTS}),
-        "http": (Q_PHONE_HTTP, {**w, "svcs": PHONE, "slow_ns": PHONE_HTTP_SLOW_MS * 1_000_000}),
         "req": (Q_SERVER_REQ, {**w, "svcs": SERVER, "slow_ns": SERVER_SLOW_MS * 1_000_000,
                                "exempt": SLOW_EXEMPT_ROUTE_RE}),
         "turns": (Q_TURNS, {**w, "svcs": SERVER}),
@@ -516,6 +550,8 @@ def api_map(qs):
     mem = m.latest(PHONE, "mclaude.app.memory")
     cpu = m.latest(PHONE, "mclaude.app.cpu")
     connected = m.latest(PHONE, "mclaude.app.connected")
+    pr = r["probe"][0] if r["probe"] else {}
+    pn = int(pr.get("n") or 0)
     if rules:
         state, reason = "failing", f"rule broken: {rules[0]['attrs'].get('rule') or '?'}"
     elif stall_max >= STALL_FAILING_MS:
@@ -527,7 +563,11 @@ def api_map(qs):
     else:
         state, reason = "ok", None
     mem_mb = None if mem is None else round(mem / 1048576)
-    nodes.append(node("phone", "Phone", state, f"mem {mem_mb} MB" if mem_mb is not None else None, reason, {
+    net = {"wifi": "Wi-Fi", "cellular": "Cellular", "wired": "Wired", "other": "Other", "none": "Offline"}.get(pr.get("iface") or "")
+    build = pr.get("build") or None
+    pvalue = " · ".join(x for x in (net, f"build {build}" if build else None) if x) or (f"mem {mem_mb} MB" if mem_mb is not None else None)
+    nodes.append(node("phone", "Phone", state, pvalue, reason, {
+        "network": net, "vpn": None if not pr.get("vpn") else pr.get("vpn") == "true", "build": build,
         "cpu_pct": rnd(cpu), "memory_mb": mem_mb, "stalls": len(stalls), "max_stall_ms": rnd(stall_max, 0) if stalls else None,
         "rule_breaks": len(rules), "ws_connected": None if connected is None else connected >= 0.5}))
 
@@ -539,45 +579,75 @@ def api_map(qs):
     vm_direct = m.latest(TUNNEL, "mclaude.tunnel.vm_direct")
     vm_rtt = m.latest(TUNNEL, "mclaude.tunnel.vm_rtt_ms")
     proxy_up = m.latest(TUNNEL, "mclaude.tunnel.vm_proxy_up")
+    carrier_n = m.latest(TUNNEL, "mclaude.tunnel.carrier")
+    protocol = CARRIER_NAMES.get(int(carrier_n)) if carrier_n else None
+    path = None if vm_reach is None or vm_reach < 0.5 else ("direct" if (vm_direct or 0) >= 0.5 else "relay")
+    # The checker sends no round trip when the ping fails, so an older value may still be the latest.
+    vm_rtt_ok = vm_rtt if path is not None else None
+    p_median = num(pr.get("median_ms")) if pn else None
+    p_reused = num(pr.get("median_reused_ms")) if int(pr.get("n_reused") or 0) else None
+    phone_hk = max(0, round(p_reused - vm_rtt_ok)) if tunnel and p_reused is not None and vm_rtt_ok is not None else None
 
     # phone - server (or phone - proxy while the tunnel is in use)
-    h = r["http"][0] if r["http"] else {}
-    hn = int(h.get("n") or 0)
-    h_median = num(h.get("median_ms")) if hn else None
-    pr = r["probe"][0] if r["probe"] else {}
-    pn = int(pr.get("n") or 0)
-    p_median = num(pr.get("median_ms")) if pn else None
+    usual = {x["path"]: num(x["usual_ms"]) for x in r["usual"] if int(x.get("n") or 0) >= 5}
+    routes = {}
+    for x in r["spans"]:
+        ro = routes.setdefault(x["path"] or "?", {"ms": [], "errors": 0})
+        ro["ms"].append(num(x["ms"]) or 0)
+        if int(x.get("status") or 0) >= 400 or x.get("StatusCode") == "Error":
+            ro["errors"] += 1
+    slow_routes, err_total, err_example = [], 0, None
+    for path_, ro in routes.items():
+        ms = sorted(ro["ms"])
+        med, mx, us = ms[len(ms) // 2], ms[-1], usual.get(path_)
+        thr = max(PHONE_HTTP_SLOW_MS, ROUTE_SLOW_FACTOR * us) if us else PHONE_HTTP_SLOW_MS
+        slow = sum(1 for v in ms if v >= thr)
+        err_total += ro["errors"]
+        if ro["errors"] and not err_example:
+            err_example = path_
+        if slow:
+            slow_routes.append({"route": path_, "slow": slow, "count": len(ms), "median_ms": round(med), "max_ms": round(mx),
+                                "usual_ms": round(us) if us else None})
+    slow_routes.sort(key=lambda x: -(x["max_ms"] / (x["usual_ms"] or PHONE_HTTP_SLOW_MS)))
+    all_ms = sorted(v for ro in routes.values() for v in ro["ms"])
+    h_median = all_ms[len(all_ms) // 2] if all_ms else None
     p_max = num(pr.get("max_ms")) if pn else None
     if not has_vitals:
         es, ereason, elabel = "nodata", "phone has no data", "no data"
     else:
         ws = "ws" if connected is None or connected >= 0.5 else "ws down"
+        first = (protocol if tunnel and protocol else ws) if ws == "ws" else ws
         shown = p_median if p_median is not None else h_median
-        elabel = ws + (f" · {fmt_ms(shown)}" if shown is not None else "")
+        elabel = first + (f" · {fmt_ms(shown)}" if shown is not None else "")
         if connected is not None and connected < 0.5:
             es, ereason = "failing", "phone WebSocket disconnected"
         elif int(pr.get("failed") or 0):
             es, ereason = "failing", f"{pr['failed']} of {pn} server probe(s) failed ({pr.get('fail_outcome') or '?'})"
         elif tunnel and quiet_s is not None and quiet_s >= TUNNEL_QUIET_FAILING_S:
             es, ereason = "failing", f"tunnel quiet {quiet_s:.0f} s while the app is open"
-        elif int(h.get("errors") or 0):
-            es, ereason = "degraded", f"{h['errors']} HTTP error(s), e.g. {h.get('error_example')}"
-        elif int(h.get("slow") or 0):
-            es, ereason = "degraded", f"HTTP request {fmt_ms(num(h.get('max_ms')))} ({h.get('slowest_path') or '?'})"
+        elif err_total:
+            es, ereason = "degraded", f"{err_total} HTTP error(s), e.g. {err_example}"
+        elif slow_routes:
+            w0 = slow_routes[0]
+            es, ereason = "degraded", (f"{w0['route']} {fmt_ms(w0['max_ms'])}" +
+                                       (f", usually {fmt_ms(w0['usual_ms'])}" if w0["usual_ms"] else ""))
         elif p_max is not None and p_max >= PROBE_SLOW_MS:
             es, ereason = "degraded", f"server probe took {fmt_ms(p_max)}"
         else:
             es, ereason = "ok", None
-    edges.append(edge("phone", "proxy" if tunnel else "server", es, elabel, ereason))
+    edetails = {"websocket": None if connected is None else ("up" if connected >= 0.5 else "down"),
+                "protocol": protocol if tunnel else None, "probes": pn, "probe_failures": int(pr.get("failed") or 0),
+                "probe_median_ms": rnd(p_median, 0), "phone_hk_ms": phone_hk, "requests": len(all_ms),
+                "request_median_ms": rnd(h_median, 0), "slow_routes": slow_routes[:5]}
+    edges.append(edge("phone", "proxy" if tunnel else "server", es, elabel, ereason, edetails))
     if tunnel:
         # For app builds that don't know the proxy box (≤175): they'd otherwise draw no phone line.
         # Newer builds skip phone–server whenever a proxy node is present.
-        edges.append(edge("phone", "server", es, elabel, ereason))
+        edges.append(edge("phone", "server", es, elabel, ereason, edetails))
 
+    freezes = [f for f in r["freezes"] if 0 < int(f["ft"]) <= at]
     if tunnel:
-        path = None if vm_reach is None or vm_reach < 0.5 else ("direct" if (vm_direct or 0) >= 0.5 else "relay")
-        # The checker sends no round trip when the ping fails, so an older value may still be the latest.
-        rtt = f"{vm_rtt:.0f} ms" if vm_rtt is not None and path is not None else None
+        rtt = f"{vm_rtt_ok:.0f} ms" if vm_rtt_ok is not None else None
         if proxy_up is not None and proxy_up < 0.5:
             ps, preason = "failing", "proxy down on the VM (sing-box not listening)"
         elif path is None:
@@ -586,17 +656,24 @@ def api_map(qs):
             ps, preason = "degraded", "Mac↔VM relayed through DERP"
         else:
             ps, preason = "ok", None
+        last = freezes[-1] if freezes else None
         nodes.append(node("proxy", "HK proxy", ps, " · ".join(x for x in (path, rtt) if x) or None, preason, {
-            "tailscale_path": path or "unreachable", "rtt_ms": rnd(vm_rtt, 0) if path else None,
+            "protocol": protocol, "phone_hk_ms": phone_hk,
+            "tailscale_path": path or "unreachable", "rtt_ms": rnd(vm_rtt_ok, 0),
             "proxy_up": None if proxy_up is None else proxy_up >= 0.5,
-            "tunnel_quiet_s": None if quiet_s is None else int(quiet_s)}))
+            "tunnel_quiet_s": None if quiet_s is None else int(quiet_s),
+            "freezes_24h": len(freezes),
+            "last_freeze": (datetime.fromtimestamp(int(last["ft"]), tz or timezone.utc).strftime("%H:%M" if tz else "%H:%M UTC") +
+                            f", stuck {fmt_dur(int(last['stuck']))}") if last else None,
+            "last_snapshot": os.path.basename(last["snapshot"]) if last and last.get("snapshot") else None}))
         if path is None:
             ts, treason = "failing", "VM didn't answer over Tailscale"
         elif path == "relay":
             ts, treason = "degraded", "relayed through DERP"
         else:
             ts, treason = "ok", None
-        edges.append(edge("proxy", "server", ts, "tailscale" + (f" · {rtt}" if rtt else ""), treason))
+        edges.append(edge("proxy", "server", ts, "tailscale" + (f" · {rtt}" if rtt else ""), treason,
+                          {"tailscale_path": path or "unreachable", "rtt_ms": rnd(vm_rtt_ok, 0)}))
 
     # server
     q = r["req"][0] if r["req"] else {}
@@ -751,8 +828,10 @@ def api_map(qs):
     nodes.append(node("obs", "Obs", state, f"lag {lag:.0f} s" if lag is not None else None, reason,
                       {"ingest_lag_s": rnd(lag)}))
 
+    fevents = [{"t": int(f["ft"]), "kind": "freeze", "node": "proxy", "trace_id": None,
+                "label": f"tunnel froze {fmt_dur(int(f['stuck']))}"} for f in freezes if int(f["ft"]) >= at - window]
     return {"at": int(at), "live": live, "window": int(window), "nodes": nodes, "edges": edges,
-            "events": map_events(events)}
+            "events": sorted(map_events(events) + fevents, key=lambda e: -e["t"])}
 
 
 def map_events(rows):
@@ -811,6 +890,8 @@ def api_timeline(qs):
         "spans": (Q_TL_SPANS, {**p, "server": SERVER, "claude": CLAUDE}),
         "activity": (Q_TL_ACTIVITY, {**p, "server": SERVER}),
         "pins": (Q_PINS, {"t0": t0, "t1": t1, "svcs": PHONE}),
+        "probe_fail": (Q_TL_PROBE_FAIL, {**p, "phone": PHONE}),
+        "freezes": (Q_FREEZES, {"t0": t0, "t1": t1 + 3_600_000, "svcs": TUNNEL}),
     }, deadline)
 
     state = ["ok"] * bins
@@ -844,6 +925,11 @@ def api_timeline(qs):
             mark(b, "failing", f"{x['model_errors']} model request error(s)")
         if int(x["server_5xx"]):
             mark(b, "failing", f"{x['server_5xx']} server 5xx")
+    for x in r["probe_fail"]:
+        mark(int(x["bin"]), "failing", f"{x['n']} server probe(s) failed")
+    freezes = [f for f in r["freezes"] if t0 <= int(f["ft"]) * 1000 <= t1]
+    for f in freezes:
+        mark(int((int(f["ft"]) * 1000 - t0) // width_ms), "failing", f"tunnel froze {fmt_dur(int(f['stuck']))}")
     up_bins = sorted(b for b, x in activity.items() if int(x["up"]))
     if up_bins and width_ms >= 30_000:
         for b in range(up_bins[0], bins):
@@ -854,8 +940,10 @@ def api_timeline(qs):
         "from": int(frm), "to": int(to), "bin_s": round(width_ms / 1000, 3),
         "bins": [{"t": int((t0 + b * width_ms) / 1000), "state": state[b], **({"reason": reason[b]} if reason[b] and state[b] != "ok" else {})}
                  for b in range(bins)],
-        "pins": [{"t": round(x["t"] / 1000, 3), "kind": "rule", "rule": x["rule"], "trace_id": x["trace_id"]}
-                 for x in r["pins"]],
+        "pins": sorted([{"t": round(x["t"] / 1000, 3), "kind": "rule", "rule": x["rule"], "trace_id": x["trace_id"]}
+                        for x in r["pins"]] +
+                       [{"t": int(f["ft"]), "kind": "freeze", "label": f"tunnel froze {fmt_dur(int(f['stuck']))}", "node": "proxy"}
+                        for f in freezes], key=lambda x: x["t"]),
     }
 
 

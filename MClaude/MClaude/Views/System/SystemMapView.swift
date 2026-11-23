@@ -1,8 +1,8 @@
 import SwiftUI
 
-// System map (docs/plan-observability.md → System map → Map screen): boxes for phone, Mac, Obs,
-// server, Claude and Bedrock with coloured lines between them, the events of the selected moment,
-// and a 24 h scrubber. Live polls the map every 3 s and the timeline every 60 s, only while the
+// System map (docs/plan-observability.md → System map → Map screen): a vertical journey drawn like
+// a subway line (phone → HK proxy → Mac: server, Claude → Bedrock), the events of the selected
+// moment, and a 24 h scrubber. Live polls the map every 3 s and the timeline every 60 s, only while the
 // screen is visible and the app is active.
 
 // MARK: - State styling
@@ -31,10 +31,6 @@ extension ObsNode {
     // Bedrock "idle" (no model request) arrives as state ok with value "idle", so no special case.
     var stateWord: String { state.word }
     var stateColor: Color { state.color }
-
-    var accessibilityText: String {
-        [label, stateWord, value, reason].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: ", ")
-    }
 }
 
 enum ObsFormat {
@@ -199,9 +195,11 @@ struct SystemMapView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var model = SystemMapModel()
     @State private var detailNodeId: NodeRef?
+    @State private var detailEdge: EdgeRef?
     @State private var finding: FindingRef?
 
     private struct NodeRef: Identifiable { let id: String }
+    private struct EdgeRef: Identifiable { let from: String; let to: String; var id: String { from + ">" + to } }
     struct FindingRef: Identifiable { let id: String; let nodeLabel: String? }
     private struct PollKey: Equatable { let live: Bool; let active: Bool; let host: String }
 
@@ -229,6 +227,10 @@ struct SystemMapView: View {
         }
         .sheet(item: $detailNodeId) { ref in
             NodeDetailSheet(node: node(ref.id))
+        }
+        .sheet(item: $detailEdge) { ref in
+            EdgeDetailSheet(edge: edge(ref.from, ref.to),
+                            fromLabel: nodeLabel(ref.from) ?? ref.from, toLabel: nodeLabel(ref.to) ?? ref.to)
         }
         .sheet(item: $finding) { ref in
             FindingSheet(traceId: ref.id, nodeLabel: ref.nodeLabel, client: model.client,
@@ -259,10 +261,18 @@ struct SystemMapView: View {
     private var content: some View {
         if let map = model.map {
             VStack(spacing: 0) {
-                MapBoard(map: map) { detailNodeId = NodeRef(id: $0) }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 14)
-                eventsStrip(map)
+                // The board and the events strip scroll together; the scrubber stays pinned.
+                ScrollView {
+                    VStack(spacing: 0) {
+                        JourneyBoard(map: map,
+                                     onNode: { detailNodeId = NodeRef(id: $0) },
+                                     onEdge: { detailEdge = EdgeRef(from: $0.from, to: $0.to) })
+                            .padding(.horizontal, 16)
+                            .padding(.top, 14)
+                        eventsStrip(map)
+                    }
+                    .padding(.bottom, 12)
+                }
                 TimelineScrubber(
                     timeline: model.timeline,
                     range: model.timelineRange,
@@ -270,7 +280,10 @@ struct SystemMapView: View {
                     onSelect: { model.select($0) }
                 )
                 .padding(.horizontal, 16)
+                .padding(.top, 10)
                 .padding(.bottom, 8)
+                .background(Theme.bgPage)
+                .overlay(alignment: .top) { Rectangle().fill(Theme.border).frame(height: 0.5) }
             }
         } else if model.failed {
             VStack(spacing: 10) {
@@ -291,12 +304,17 @@ struct SystemMapView: View {
     }
 
     private func node(_ id: String) -> ObsNode {
-        model.map.flatMap { m in m.nodes.first { $0.id == id } } ?? MapBoard.placeholder(id)
+        model.map.flatMap { m in m.nodes.first { $0.id == id } } ?? JourneyBoard.placeholder(id)
+    }
+
+    private func edge(_ from: String, _ to: String) -> ObsEdge {
+        model.map.flatMap { m in m.edges.first { $0.from == from && $0.to == to } }
+            ?? JourneyBoard.placeholderEdge(from, to)
     }
 
     private func nodeLabel(_ id: String?) -> String? {
         guard let id else { return nil }
-        return model.map?.nodes.first { $0.id == id }?.label ?? MapBoard.defaultLabels[id] ?? id
+        return model.map?.nodes.first { $0.id == id }?.label ?? JourneyBoard.defaultLabels[id] ?? id
     }
 
     // MARK: Events strip
@@ -343,30 +361,28 @@ struct SystemMapView: View {
                     .foregroundStyle(Theme.textMuted)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
-                Spacer(minLength: 0)
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(events) { eventRow($0) }
-                    }
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(events) { eventRow($0) }
                 }
             }
         }
-        .frame(maxHeight: .infinity, alignment: .top)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
     private func eventRow(_ e: ObsEvent) -> some View {
         let label = nodeLabel(e.node)
         let title = e.title
+        let marked = e.isRule || e.isFreeze
         let row = HStack(spacing: 8) {
-            Text(e.isRule ? "▲" : "•")
+            Text(marked ? "▲" : "•")
                 .font(.claudeCaption)
-                .foregroundStyle(e.isRule ? Theme.danger : Theme.textMuted)
+                .foregroundStyle(e.isRule ? Theme.danger : e.isFreeze ? Theme.warning : Theme.textMuted)
                 .frame(width: 12)
             Text([title, label].compactMap { $0 }.joined(separator: " · "))
-                .font(e.isRule ? .claudeCaptionSemibold : .claudeCaption)
-                .foregroundStyle(e.isRule ? Theme.textPrimary : Theme.textSecondary)
+                .font(marked ? .claudeCaptionSemibold : .claudeCaption)
+                .foregroundStyle(marked ? Theme.textPrimary : Theme.textSecondary)
                 .lineLimit(1)
             Spacer(minLength: 4)
             Text(ObsFormat.hms(Date(timeIntervalSince1970: e.t)))
@@ -387,178 +403,358 @@ struct SystemMapView: View {
                 .buttonStyle(DrawerRowStyle(selected: false))
                 .accessibilityLabel("Rule break \(title)\(label.map { " on \($0)" } ?? ""), \(ObsFormat.hms(Date(timeIntervalSince1970: e.t)))")
                 .accessibilityHint("Opens the finding")
+        } else if e.isFreeze {
+            row.accessibilityElement(children: .ignore)
+                .accessibilityLabel("Tunnel freeze, \(title)\(label.map { " on \($0)" } ?? ""), \(ObsFormat.hms(Date(timeIntervalSince1970: e.t)))")
         } else {
             row.accessibilityElement(children: .combine)
         }
     }
 }
 
-// MARK: - Board (boxes and lines)
+// MARK: - Board (the vertical journey)
 
-/// Fixed two-column layout from the wireframe: Phone, Mac, Obs on the left; Server, Claude,
-/// Bedrock on the right. While the API returns a `proxy` node (the China-trip tunnel), the HK proxy
-/// box takes Server's place at the top right and the right column moves down a row
-/// (docs/plan-observability.md → Map screen). Lines are drawn in a Canvas behind the boxes; Mac and
-/// Obs have none.
-private struct MapBoard: View {
+/// Top to bottom in the order a message travels, drawn like a subway line
+/// (docs/plan-observability.md → Map screen → Layout): a track down the left with a stop per hop,
+/// each piece's card to the right of its stop, and each edge's label on the track between two
+/// stops. Server and Claude (plus Obs, which has a card but no stop) sit in the Mac · Toronto panel.
+/// The HK proxy stop is there only while the API returns a `proxy` node; then phone–server (kept
+/// for older builds) isn't drawn.
+private struct JourneyBoard: View {
     let map: ObsMap
-    let onTap: (String) -> Void
+    let onNode: (String) -> Void
+    let onEdge: (ObsEdge) -> Void
 
-    static let slots: [String: (col: Int, row: Int)] = [
-        "phone": (0, 0), "mac": (0, 1), "obs": (0, 2),
-        "server": (1, 0), "claude": (1, 1), "bedrock": (1, 2),
-    ]
-    static let proxySlots: [String: (col: Int, row: Int)] = [
-        "phone": (0, 0), "mac": (0, 1), "obs": (0, 2),
-        "proxy": (1, 0), "server": (1, 1), "claude": (1, 2), "bedrock": (1, 3),
-    ]
     static let defaultLabels = ["phone": "Phone", "server": "Server", "claude": "Claude",
                                 "bedrock": "Bedrock", "mac": "Mac", "obs": "Obs", "proxy": "HK proxy"]
-    static let order = ["phone", "server", "mac", "claude", "obs", "bedrock"]
-    static let proxyOrder = ["phone", "proxy", "mac", "server", "obs", "claude", "bedrock"]
-
-    private var hasProxy: Bool { map.nodes.contains { $0.id == "proxy" } }
-    private var slots: [String: (col: Int, row: Int)] { hasProxy ? Self.proxySlots : Self.slots }
-
-    /// The edges to draw. With a proxy box the API also keeps phone–server (for older builds).
-    private var edges: [ObsEdge] {
-        hasProxy ? map.edges.filter { !($0.from == "phone" && $0.to == "server") } : map.edges
-    }
+    static let icons = ["phone": "iphone", "proxy": "globe.asia.australia", "mac": "desktopcomputer",
+                        "server": "server.rack", "claude": "sparkle", "obs": "chart.xyaxis.line",
+                        "bedrock": "cloud"]
 
     /// A node the API didn't return: drawn as "no data", never as healthy.
     static func placeholder(_ id: String) -> ObsNode {
         ObsNode(id: id, label: defaultLabels[id] ?? id, state: .nodata, value: nil, reason: "Not in the API response", details: nil)
     }
 
-    private let boxW: CGFloat = 122
-    private let boxH: CGFloat = 78
-    private let gapY: CGFloat = 34
-
-    private var height: CGFloat {
-        let rows = CGFloat((slots.values.map(\.row).max() ?? 2) + 1)
-        return boxH * rows + gapY * (rows - 1)
+    static func placeholderEdge(_ from: String, _ to: String) -> ObsEdge {
+        ObsEdge(from: from, to: to, state: .nodata, label: nil, reason: "Not in the API response", details: nil)
     }
 
-    private func frame(_ id: String, width: CGFloat) -> CGRect? {
-        guard let slot = slots[id] else { return nil }
-        let x = slot.col == 0 ? 4 : width - boxW - 4
-        return CGRect(x: x, y: CGFloat(slot.row) * (boxH + gapY), width: boxW, height: boxH)
-    }
+    /// Leading space before the track, inside and outside the Mac panel, so the track is one line.
+    static let inset: CGFloat = 8
+    static let panelRadius: CGFloat = 16
 
-    private func nodes() -> [ObsNode] {
-        (hasProxy ? Self.proxyOrder : Self.order).map { id in map.nodes.first { $0.id == id } ?? Self.placeholder(id) }
-    }
+    private var hasProxy: Bool { map.nodes.contains { $0.id == "proxy" } }
 
-    /// Start and end points of an edge: horizontal between columns, vertical within one.
-    private func segment(_ e: ObsEdge, width: CGFloat) -> (CGPoint, CGPoint, vertical: Bool)? {
-        guard let a = frame(e.from, width: width), let b = frame(e.to, width: width) else { return nil }
-        if abs(a.midY - b.midY) < 1 {
-            let (l, r) = a.minX < b.minX ? (a, b) : (b, a)
-            return (CGPoint(x: l.maxX, y: l.midY), CGPoint(x: r.minX, y: r.midY), false)
-        }
-        let (t, btm) = a.minY < b.minY ? (a, b) : (b, a)
-        return (CGPoint(x: t.midX, y: t.maxY), CGPoint(x: btm.midX, y: btm.minY), true)
+    private func node(_ id: String) -> ObsNode { map.nodes.first { $0.id == id } ?? Self.placeholder(id) }
+
+    private func edge(_ a: String, _ b: String) -> ObsEdge {
+        map.edges.first { $0.joins(a, b) } ?? Self.placeholderEdge(a, b)
     }
 
     var body: some View {
-        GeometryReader { geo in
-            let w = geo.size.width
-            ZStack(alignment: .topLeading) {
-                Canvas { ctx, _ in
-                    for e in edges {
-                        guard let seg = segment(e, width: w) else { continue }
-                        let (p, q) = (seg.0, seg.1)
-                        var path = Path()
-                        path.move(to: p)
-                        path.addLine(to: q)
-                        let dash: [CGFloat] = e.state == .nodata ? [5, 4] : []
-                        ctx.stroke(path, with: .color(e.state.color),
-                                   style: StrokeStyle(lineWidth: 3, lineCap: .round, dash: dash))
-                    }
-                }
-                .accessibilityHidden(true)
+        let phoneOut = hasProxy ? edge("phone", "proxy") : edge("phone", "server")
+        let toServer = hasProxy ? edge("proxy", "server") : phoneOut
+        let serverClaude = edge("server", "claude")
+        let claudeBedrock = edge("claude", "bedrock")
 
-                ForEach(edges.indices, id: \.self) { i in
-                    let e = edges[i]
-                    if let seg = segment(e, width: w), let label = e.label, !label.isEmpty {
-                        let (p, q, vertical) = (seg.0, seg.1, seg.vertical)
-                        edgeLabel(label, edge: e)
-                            .frame(width: vertical ? 120 : max(0, q.x - p.x - 8), alignment: vertical ? .trailing : .center)
-                            .position(vertical ? CGPoint(x: p.x - 10 - 60, y: (p.y + q.y) / 2)
-                                               : CGPoint(x: (p.x + q.x) / 2, y: p.y - 11))
-                    }
-                }
-
-                ForEach(nodes()) { node in
-                    if let f = frame(node.id, width: w) {
-                        NodeBox(node: node) { onTap(node.id) }
-                            .frame(width: f.width, height: f.height)
-                            .position(x: f.midX, y: f.midY)
-                    }
-                }
+        VStack(alignment: .leading, spacing: 0) {
+            stop(node("phone"), above: nil, below: phoneOut, ring: Theme.bgPage)
+                .padding(.leading, Self.inset)
+            if hasProxy {
+                segment(phoneOut).padding(.leading, Self.inset)
+                stop(node("proxy"), above: phoneOut, below: toServer, ring: Theme.bgPage)
+                    .padding(.leading, Self.inset)
             }
+            segment(toServer).padding(.leading, Self.inset)
+            macPanel(toServer: toServer, serverClaude: serverClaude, claudeBedrock: claudeBedrock)
+            segment(claudeBedrock).padding(.leading, Self.inset)
+            stop(node("bedrock"), above: claudeBedrock, below: nil, ring: Theme.bgPage)
+                .padding(.leading, Self.inset)
         }
-        .frame(height: height)
     }
 
-    private func edgeLabel(_ text: String, edge e: ObsEdge) -> some View {
-        let from = map.nodes.first { $0.id == e.from }?.label ?? Self.defaultLabels[e.from] ?? e.from
-        let to = map.nodes.first { $0.id == e.to }?.label ?? Self.defaultLabels[e.to] ?? e.to
-        return Text(text)
-            .font(.claudeFootnote)
-            .foregroundStyle(Theme.textMuted)
-            .lineLimit(1)
-            .minimumScaleFactor(0.75)
-            .accessibilityLabel("\(from) to \(to) link, \(e.state.word), \(text)")
+    /// Server, Claude and Obs run on the Mac; the panel's header is the Mac's own box.
+    private func macPanel(toServer: ObsEdge, serverClaude: ObsEdge, claudeBedrock: ObsEdge) -> some View {
+        let ring = Theme.bgSunken
+        return VStack(alignment: .leading, spacing: 0) {
+            MacHeader(node: node("mac")) { onNode("mac") }
+                .padding(.vertical, 12)
+                .trackRow(above: toServer, below: toServer)
+            stop(node("server"), above: toServer, below: serverClaude, ring: ring)
+            segment(serverClaude)
+            stop(node("claude"), above: serverClaude, below: claudeBedrock, ring: ring)
+            // Obs has a card but no stop: messages don't pass through it.
+            card(node("obs"))
+                .padding(.top, 10)
+                .padding(.bottom, 12)
+                .trackRow(above: claudeBedrock, below: claudeBedrock)
+        }
+        .padding(.horizontal, Self.inset)
+        .background(Theme.bgSunken, in: RoundedRectangle(cornerRadius: Self.panelRadius, style: .continuous))
+        .claudeHairline(radius: Self.panelRadius)
+    }
+
+    private func card(_ n: ObsNode) -> some View {
+        NodeCard(node: n, title: Self.title(n), value: Self.value(n)) { onNode(n.id) }
+    }
+
+    private func stop(_ n: ObsNode, above: ObsEdge?, below: ObsEdge?, ring: Color) -> some View {
+        card(n).trackRow(above: above, below: below, dot: n.stateColor, ring: ring)
+    }
+
+    private func segment(_ e: ObsEdge) -> some View {
+        EdgeSegment(edge: e, from: nodeLabel(e.from), to: nodeLabel(e.to)) { onEdge(e) }
+    }
+
+    private func nodeLabel(_ id: String) -> String {
+        map.nodes.first { $0.id == id }?.label ?? Self.defaultLabels[id] ?? id
+    }
+
+    /// The card's title, with the fixed place text from the spec.
+    static func title(_ n: ObsNode) -> String {
+        switch n.id {
+        case "bedrock": "\(n.label) · AWS"
+        case "mac": "\(n.label) · Toronto"
+        default: n.label
+        }
+    }
+
+    static func value(_ n: ObsNode) -> String? {
+        let v = n.value?.isEmpty == false ? n.value : nil
+        if n.id == "proxy" { return ["Hong Kong", v].compactMap { $0 }.joined(separator: " · ") }
+        return v
     }
 }
 
-private struct NodeBox: View {
+private extension View {
+    /// Leaves room for the track on the left and draws it behind the row at the row's full height:
+    /// `above` from the top to the middle, `below` from the middle to the bottom, and a stop dot in
+    /// the middle when `dot` is set.
+    func trackRow(above: ObsEdge?, below: ObsEdge?, dot: Color? = nil, ring: Color = Theme.bgPage) -> some View {
+        padding(.leading, Track.width + Track.gap)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(alignment: .leading) {
+                Track(above: above, below: below, dot: dot, ring: ring)
+                    .frame(width: Track.width)
+            }
+    }
+}
+
+/// One row's piece of the track: coloured by the edge's state, dashed when it's `nodata`.
+private struct Track: View {
+    static let width: CGFloat = 18
+    static let gap: CGFloat = 8
+    let above: ObsEdge?
+    let below: ObsEdge?
+    let dot: Color?
+    let ring: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            let x = size.width / 2, mid = size.height / 2
+            func line(_ e: ObsEdge, _ y0: CGFloat, _ y1: CGFloat) {
+                guard y1 > y0 else { return }
+                var p = Path()
+                p.move(to: CGPoint(x: x, y: y0))
+                p.addLine(to: CGPoint(x: x, y: y1))
+                ctx.stroke(p, with: .color(e.state.color),
+                           style: StrokeStyle(lineWidth: 3, lineCap: .butt, dash: e.state == .nodata ? [5, 4] : []))
+            }
+            // Half a point past each row edge, so neighbouring rows' pieces join without a seam.
+            if let above { line(above, -0.5, mid) }
+            if let below { line(below, mid, size.height + 0.5) }
+            if let dot {
+                let r: CGFloat = 6, ringW: CGFloat = 3
+                ctx.fill(Path(ellipseIn: CGRect(x: x - r - ringW, y: mid - r - ringW,
+                                                width: 2 * (r + ringW), height: 2 * (r + ringW))),
+                         with: .color(ring))
+                ctx.fill(Path(ellipseIn: CGRect(x: x - r, y: mid - r, width: 2 * r, height: 2 * r)), with: .color(dot))
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+/// The state dot and word ("ok", "degraded", "failing", "no data"), always shown together.
+private struct StateBadge: View {
+    let state: ObsState
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle().fill(state.color).frame(width: 7, height: 7)
+            Text(state.word)
+                .font(.claudeCaptionSemibold)
+                .foregroundStyle(state.color)
+                .lineLimit(1)
+        }
+        .fixedSize()
+    }
+}
+
+private struct NodeIcon: View {
     let node: ObsNode
+
+    var body: some View {
+        Image(systemName: JourneyBoard.icons[node.id] ?? "circle")
+            .font(.system(size: 15, weight: .regular))
+            .foregroundStyle(node.stateColor)
+            .frame(width: 20)
+    }
+}
+
+/// A piece's card: icon, label, state dot and word, and the value on a second line.
+private struct NodeCard: View {
+    let node: ObsNode
+    let title: String
+    let value: String?
     let onTap: () -> Void
 
     var body: some View {
         Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(node.label)
-                    .font(.claudeUISemibold)
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
-                HStack(spacing: 5) {
-                    Circle().fill(node.stateColor).frame(width: 7, height: 7)
-                    Text(node.stateWord)
-                        .font(.claudeCaptionSemibold)
-                        .foregroundStyle(node.stateColor)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    NodeIcon(node: node)
+                    Text(title)
+                        .font(.claudeUISemibold)
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 6)
+                    StateBadge(state: node.state)
                 }
-                Text(node.value ?? " ")
-                    .font(.claudeMono(11))
+                Text(value ?? "—")
+                    .font(.claudeMono(12))
                     .foregroundStyle(Theme.textSecondary)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.7)
+                    .minimumScaleFactor(0.75)
+                    .padding(.leading, 28)
             }
-            .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            .background(Theme.bgRaised, in: RoundedRectangle(cornerRadius: Theme.radiusCard, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.radiusCard, style: .continuous)
-                    .strokeBorder(node.stateColor.opacity(node.state == .nodata ? 0.6 : 1),
-                                  style: StrokeStyle(lineWidth: 1.5,
-                                                     dash: node.state == .nodata ? [4, 3] : []))
-            )
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .claudeCard()
+            .overlay {
+                // Healthy cards keep the hairline; anything else is outlined in its state colour.
+                if node.state != .ok {
+                    RoundedRectangle(cornerRadius: Theme.radiusCard, style: .continuous)
+                        .strokeBorder(node.state.color.opacity(node.state == .nodata ? 0.6 : 1),
+                                      style: StrokeStyle(lineWidth: 1.5, dash: node.state == .nodata ? [4, 3] : []))
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(node.accessibilityText)
+        .accessibilityLabel(JourneyBoard.accessibilityText([title, node.stateWord, value, node.reason]))
         .accessibilityAddTraits(.isButton)
         .accessibilityHint("Shows details")
     }
 }
 
+/// The Mac panel's header: the Mac's own box (CPU, free space).
+private struct MacHeader: View {
+    let node: ObsNode
+    let onTap: () -> Void
+
+    var body: some View {
+        let title = JourneyBoard.title(node)
+        let value = JourneyBoard.value(node)
+        Button(action: onTap) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    NodeIcon(node: node)
+                    Text(title)
+                        .font(.claudeUISemibold)
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 6)
+                    StateBadge(state: node.state)
+                }
+                Text(value ?? "—")
+                    .font(.claudeMono(12))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .padding(.leading, 28)
+            }
+            .padding(.horizontal, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(JourneyBoard.accessibilityText([title, node.stateWord, value, node.reason]))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityHint("Shows details")
+    }
+}
+
+/// The track between two stops, with the edge's label beside it (and, when the edge isn't ok, its
+/// state word and reason). The whole row is the tap target for the edge's sheet.
+private struct EdgeSegment: View {
+    let edge: ObsEdge
+    let from: String
+    let to: String
+    let onTap: () -> Void
+
+    var body: some View {
+        let label = edge.label?.isEmpty == false ? edge.label : nil
+        let reason = edge.state != .ok && edge.reason?.isEmpty == false ? edge.reason : nil
+        Button(action: onTap) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    if let label {
+                        Text(label)
+                            .font(.claudeMono(12))
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                    // The word, unless the label already says it (the API labels a nodata edge "no data").
+                    if edge.state != .ok || label == nil, label?.lowercased() != edge.state.word {
+                        Text(edge.state.word)
+                            .font(.claudeCaptionSemibold)
+                            .foregroundStyle(edge.state.color)
+                            .lineLimit(1)
+                    }
+                }
+                if let reason {
+                    Text(reason)
+                        .font(.claudeFootnote)
+                        .foregroundStyle(Theme.textMuted)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+            }
+            .padding(.leading, 12)
+            .padding(.vertical, 9)
+            .frame(minHeight: 34)
+            .trackRow(above: edge, below: edge)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(JourneyBoard.accessibilityText(["\(from) to \(to) link", edge.state.word, label, reason]))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityHint("Shows details")
+    }
+}
+
+extension JourneyBoard {
+    /// "Phone, ok, Cellular · build 177": the non-empty parts, comma-separated.
+    static func accessibilityText(_ parts: [String?]) -> String {
+        var out: [String] = []
+        for case let p? in parts where !p.isEmpty && !out.contains(where: { $0.lowercased() == p.lowercased() }) {
+            out.append(p)
+        }
+        return out.joined(separator: ", ")
+    }
+}
+
 // MARK: - Scrubber
 
-/// The last 24 h in bins coloured by their worst state, with ▲ pins for rule breaks. Dragging
-/// selects a moment (snapping to a pin within 8 pt).
+/// The last 24 h in bins coloured by their worst state, with ▲ pins: red for rule breaks, amber for
+/// tunnel freezes. Dragging selects a moment (snapping to a pin within 8 pt).
 private struct TimelineScrubber: View {
     let timeline: ObsTimeline?
     let range: ClosedRange<Date>?
@@ -617,7 +813,7 @@ private struct TimelineScrubber: View {
                             tri.addLine(to: CGPoint(x: x + 4.5, y: pinH - 1))
                             tri.addLine(to: CGPoint(x: x - 4.5, y: pinH - 1))
                             tri.closeSubpath()
-                            ctx.fill(tri, with: .color(Theme.danger))
+                            ctx.fill(tri, with: .color(pin.isFreeze ? Theme.warning : Theme.danger))
                         }
                         // Selected moment (or now, while Live).
                         let sx = selected.map { fraction($0, range) * size.width } ?? size.width - 1
@@ -675,6 +871,10 @@ private struct TimelineScrubber: View {
         let at = selected ?? range.upperBound
         let i = min(timeline.bins.count - 1, Int(fraction(at, range) * CGFloat(timeline.bins.count)))
         let state = timeline.bins[max(0, i)].state.word
-        return "\(selected == nil ? "Live" : "At \(ObsFormat.hm(at))"), worst state \(state), \(timeline.pins.count) rule breaks"
+        let rules = timeline.pins.filter(\.isRule).count
+        let freezes = timeline.pins.filter(\.isFreeze).count
+        var text = "\(selected == nil ? "Live" : "At \(ObsFormat.hm(at))"), worst state \(state), \(rules) rule breaks"
+        if freezes > 0 { text += ", \(freezes) tunnel \(freezes == 1 ? "freeze" : "freezes")" }
+        return text
     }
 }
