@@ -63,6 +63,16 @@ final class TranscriptProbe {
 
     // MARK: - Inputs
 
+    /// The transcript view left the screen (the session switched to its terminal view, or closed):
+    /// no blank checks until it's back (Ops F-62: the terminal view was showing, the transcript's
+    /// rows were gone, and that was reported as a blank transcript).
+    func transcriptHidden(sessionId: String) {
+        guard sessionId == self.sessionId else { return }   // a newer transcript already took over
+        note(.context, ["session_id": sessionId, "hidden": true])
+        self.sessionId = ""
+        blankCheck?.cancel(); blankCheck = nil
+    }
+
     func context(sessionId: String, eventCount: Int) {
         let opened = sessionId != self.sessionId
         if opened { Telemetry.shared.contextSessionId = sessionId }
@@ -566,6 +576,8 @@ private struct TranscriptViewportProbe: ViewModifier {
             .onChange(of: eventCount, initial: true) { _, count in
                 TranscriptProbe.shared.context(sessionId: sessionId, eventCount: count)
             }
+            .onAppear { TranscriptProbe.shared.context(sessionId: sessionId, eventCount: eventCount) }
+            .onDisappear { TranscriptProbe.shared.transcriptHidden(sessionId: sessionId) }   // Ops F-62
         if #available(iOS 18.0, *) {
             measured.onScrollGeometryChange(for: TranscriptProbe.ScrollSample.self) { g in
                 func r(_ v: CGFloat) -> CGFloat { (v * 2).rounded() / 2 }

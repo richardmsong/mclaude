@@ -168,6 +168,15 @@ struct SessionDetailView: View {
             #endif
         }
         #if DEBUG
+        // Simulator check (Ops F-62): `-MClaudeShowTerminal YES` switches to the terminal view 8 s
+        // after the session opens (the transcript's rows go away; no blank should be reported).
+        .task {
+            guard UserDefaults.standard.bool(forKey: "MClaudeShowTerminal") else { return }
+            try? await Task.sleep(for: .seconds(8))
+            showStructured = false
+        }
+        #endif
+        #if DEBUG
         // Simulator check (Ops F-44): `-MClaudeResizeLoop YES` opens and closes a 313pt space under
         // the composer 6 times (the keyboard's effect on the transcript's frame; the simulator shows
         // no software keyboard) and prints whether the transcript is still at its newest end.
