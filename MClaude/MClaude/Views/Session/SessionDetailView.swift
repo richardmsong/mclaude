@@ -267,6 +267,7 @@ struct SessionDetailView: View {
                                 .font(.claudeUISemibold)
                                 .foregroundStyle(session?.isOps == true ? Theme.ops : Theme.textPrimary)
                                 .lineLimit(1)
+                            if session?.isSkippingPermissions == true { SkipPermissionsMark() }
                         }
                     }
                     .buttonStyle(.plain)

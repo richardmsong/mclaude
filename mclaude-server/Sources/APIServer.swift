@@ -255,7 +255,8 @@ func buildRouter(monitor: SessionManager, broadcaster: WSBroadcaster, sessionSto
             let podName = await k8s.createSession(cwd: req.cwd, token: token)
             sessionId = podName.map { "k8s-\($0)" }
         } else {
-            sessionId = await capturedMonitor.createSession(cwd: req.cwd, token: token, name: req.name)
+            sessionId = await capturedMonitor.createSession(cwd: req.cwd, token: token, name: req.name,
+                                                            skipPermissions: req.skipPermissions == true)
         }
 
         if let sessionId {
@@ -869,6 +870,25 @@ func buildRouter(monitor: SessionManager, broadcaster: WSBroadcaster, sessionSto
         let data = try JSONSerialization.data(withJSONObject: ["status": "ok", "name": stored])
         return Response(status: .ok, headers: [.contentType: "application/json"],
                         body: .init(byteBuffer: .init(data: data)))
+    }
+
+    // Switch auto mode / skipped permissions (docs/design-claude-uplift.md → Skipping permissions → Switch)
+    struct PermissionsBody: Decodable { let skipPermissions: Bool }
+    router.post("/sessions/:id/permissions") { request, context in
+        guard let id = context.parameters.get("id") else { return Response(status: .badRequest) }
+        guard let userId = await requireAuth(request: request) else { return unauthorized }
+        guard await capturedStore!.userOwns(sessionId: id, userId: userId) else { return jsonObjectResponse(.notFound, ["error": "not found"]) }
+        let body = try await request.body.collect(upTo: 4096)
+        guard let req = try? JSONDecoder().decode(PermissionsBody.self, from: body) else {
+            return jsonObjectResponse(.badRequest, ["error": "skipPermissions required"])
+        }
+        switch await capturedMonitor.setSkipPermissions(id: id, skip: req.skipPermissions) {
+        case .unchanged: return jsonObjectResponse(.ok, ["status": "unchanged"])
+        case .restarting: return jsonObjectResponse(.ok, ["status": "restarting"])
+        case .saved: return jsonObjectResponse(.ok, ["status": "saved"])
+        case .busy: return jsonObjectResponse(.conflict, ["error": "Finish or stop the current turn first"])
+        case .notFound: return jsonObjectResponse(.notFound, ["error": "not found"])
+        }
     }
 
     // Mark a session read (docs/design-claude-uplift.md → Read state): owner or laptop owner, else 404

@@ -48,6 +48,10 @@ struct SessionInfoView: View {
     /// Cross-session peers (Messages card); empty hides the card (also on 404 / error / while loading).
     @State private var peers: [PeerSummary] = []
     @FocusState private var titleFocused: Bool
+    // Permissions card (docs/design-claude-uplift.md → Skipping permissions → Info screen)
+    @State private var confirmSkip = false
+    @State private var savingPermissions = false
+    @State private var permissionsError: String?
 
     private var session: ClaudeSession? { appState.sessions.first { $0.id == sessionId } }
 
@@ -56,6 +60,7 @@ struct SessionInfoView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     titleCard
+                    if let session, !session.isK8s { permissionsCard(session) }
                     if !peers.isEmpty { PeerListCard(peers: peers) }
                     if let usage {
                         contextCard(usage)
@@ -228,6 +233,66 @@ struct SessionInfoView: View {
             titleFocused = false
         } catch {
             renameFailed = true
+        }
+    }
+
+    // MARK: Permissions
+
+    private func permissionsCard(_ session: ClaudeSession) -> some View {
+        let skipping = session.isSkippingPermissions
+        let binding = Binding<Bool>(
+            get: { skipping },
+            set: { on in
+                guard on != skipping else { return }
+                permissionsError = nil
+                if on { confirmSkip = true } else { Task { await setSkip(false) } }
+            })
+        return VStack(alignment: .leading, spacing: 10) {
+            cardTitle("Permissions")
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(skipping ? "Skipping permissions" : "Auto mode")
+                        .font(.claudeUISemibold)
+                        .foregroundStyle(skipping ? Theme.danger : Theme.textPrimary)
+                    Text(skipping ? "Claude runs every tool without asking" : "A classifier blocks risky actions")
+                        .font(.claudeFootnote)
+                        .foregroundStyle(Theme.textMuted)
+                }
+                Spacer(minLength: 8)
+                if savingPermissions { ProgressView().controlSize(.small).tint(Theme.textMuted) }
+                Toggle("Skip permissions", isOn: binding)
+                    .labelsHidden()
+                    .tint(Theme.danger)
+                    .disabled(savingPermissions)
+                    .accessibilityLabel("Skip permissions")
+            }
+            if let permissionsError {
+                Text(permissionsError)
+                    .font(.claudeCaption)
+                    .foregroundStyle(Theme.danger)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .claudeCard()
+        .confirmationDialog("Skip permission checks?", isPresented: $confirmSkip, titleVisibility: .visible) {
+            Button("Skip permissions", role: .destructive) { Task { await setSkip(true) } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Claude will restart and run every tool without asking, including destructive commands.")
+        }
+    }
+
+    private func setSkip(_ skip: Bool) async {
+        savingPermissions = true
+        permissionsError = nil
+        defer { savingPermissions = false }
+        do {
+            try await appState.setSkipPermissions(id: sessionId, skip: skip)
+        } catch APIError.http(status: 409) {
+            permissionsError = "Finish or stop the current turn first"
+        } catch {
+            permissionsError = "Couldn't change permissions"
         }
     }
 

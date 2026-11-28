@@ -118,6 +118,14 @@ public struct ClaudeSession: Codable, Identifiable, Sendable {
     public let peerTurnPeer: String?
     /// Background tasks Claude started that are still running (nil = none).
     public let backgroundTasks: Int?
+    /// Launched with permission checks skipped instead of auto mode (nil = auto mode / older
+    /// server). docs/design-claude-uplift.md → Skipping permissions.
+    public let skipPermissions: Bool?
+
+    public var isSkippingPermissions: Bool { skipPermissions == true }
+
+    /// Run by the k8s runtime (no permission mode, rename or restart).
+    public var isK8s: Bool { id.hasPrefix("k8s-") }
 
     /// What the list is ordered by: your last input (older servers: the last status change).
     public var orderDate: Date { lastInputAt ?? lastActivity }

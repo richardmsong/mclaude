@@ -75,8 +75,12 @@ server.tool(
   {
     cwd: z.string().describe("Working directory for the new session (absolute path)"),
     prompt: z.string().optional().describe("Initial prompt to send to the session after creation"),
+    skipPermissions: z
+      .boolean()
+      .optional()
+      .describe("Run with every permission check skipped instead of auto mode (default false)"),
   },
-  async ({ cwd, prompt }) => {
+  async ({ cwd, prompt, skipPermissions }) => {
     // Snapshot existing session IDs before creation
     const existingSessions = (await api("/sessions")) as Array<{ id: string }>;
     const existingIds = new Set(existingSessions.map((s) => s.id));
@@ -84,7 +88,7 @@ server.tool(
     await api("/sessions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cwd }),
+      body: JSON.stringify(skipPermissions ? { cwd, skipPermissions: true } : { cwd }),
     });
 
     if (prompt) {

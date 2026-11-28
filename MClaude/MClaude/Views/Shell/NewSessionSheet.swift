@@ -12,6 +12,9 @@ struct NewSessionSheet: View {
     @State private var isLoading = true
     @State private var searchText = ""
     @State private var showOther = false
+    /// Create in skipped-permissions mode; off each time the sheet opens
+    /// (docs/design-claude-uplift.md → Skipping permissions → New Session sheet).
+    @State private var skipPermissions = false
 
     private static let recentLimit = 5
     private static let recentWindow: TimeInterval = 30 * 86400
@@ -67,6 +70,7 @@ struct NewSessionSheet: View {
                     }
                 } else {
                     List {
+                        skipPermissionsSection
                         if !query.isEmpty {
                             searchSection
                         } else {
@@ -97,6 +101,30 @@ struct NewSessionSheet: View {
     }
 
     // MARK: - Sections
+
+    private var skipPermissionsSection: some View {
+        Section {
+            Toggle(isOn: $skipPermissions) {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.shield")
+                        .font(.system(size: 15))
+                        .foregroundStyle(skipPermissions ? Theme.danger : Theme.textMuted)
+                        .frame(width: 20)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Skip permissions")
+                            .font(.claudeUI)
+                            .foregroundStyle(Theme.textPrimary)
+                        Text("Claude runs every tool without asking")
+                            .font(.claudeFootnote)
+                            .foregroundStyle(Theme.textMuted)
+                    }
+                }
+            }
+            .tint(Theme.danger)
+            .listRowBackground(Theme.bgRaised)
+        }
+    }
 
     @ViewBuilder
     private var searchSection: some View {
@@ -209,7 +237,7 @@ struct NewSessionSheet: View {
 
     private func create(cwd: String) {
         Task {
-            let id = try? await appState.client.createSession(cwd: cwd)
+            let id = try? await appState.client.createSession(cwd: cwd, skipPermissions: skipPermissions)
             onCreated(id ?? nil)
             dismiss()
         }

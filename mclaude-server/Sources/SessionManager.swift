@@ -27,6 +27,8 @@ struct ManagedSessionRecord: Codable, Sendable {
     var notified: Bool?
     /// Background tasks still running in the current process; any left at a launch were interrupted
     var backgroundTasks: [BackgroundTask]?
+    /// Launch with --permission-mode bypassPermissions instead of auto (docs/design-claude-uplift.md → Skipping permissions)
+    var skipPermissions: Bool?
 }
 
 /// Claude's tasks, from its stdout `system` lines (task_started / task_updated /
@@ -498,7 +500,7 @@ actor SessionManager {
 
     // MARK: - API surface
 
-    func createSession(cwd: String, token: String?, name: String?) async -> String? {
+    func createSession(cwd: String, token: String?, name: String?, skipPermissions: Bool = false) async -> String? {
         guard !draining else { return nil }
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: cwd, isDirectory: &isDir), isDir.boolValue else {
@@ -511,7 +513,8 @@ actor SessionManager {
         let record = ManagedSessionRecord(
             id: "s\(index)", index: index, claudeSessionId: UUID().uuidString.lowercased(), cwd: cwd,
             windowName: name ?? (cwd as NSString).lastPathComponent, createdAt: now,
-            oauthToken: token, hasConversation: false, lastInputAt: now)
+            oauthToken: token, hasConversation: false, lastInputAt: now,
+            skipPermissions: skipPermissions ? true : nil)
         let live = LiveSession(record: record)
         sessions[record.id] = live
         persist()
@@ -521,7 +524,7 @@ actor SessionManager {
             return nil
         }
         publishSessions()
-        print("[sessions] Created \(record.id) in \(cwd) (claude session \(record.claudeSessionId))")
+        print("[sessions] Created \(record.id) in \(cwd) (claude session \(record.claudeSessionId)\(skipPermissions ? ", permissions skipped" : ""))")
         return record.id
     }
 
@@ -977,6 +980,24 @@ actor SessionManager {
         return name
     }
 
+    enum PermissionsOutcome: Sendable, Equatable { case unchanged, restarting, saved, busy, notFound }
+
+    /// Switch a session between auto mode and skipped permissions (docs/design-claude-uplift.md →
+    /// Skipping permissions → Switch). A running idle process restarts into the new mode.
+    func setSkipPermissions(id: String, skip: Bool) -> PermissionsOutcome {
+        guard let live = sessions[id] else { return .notFound }
+        if (live.record.skipPermissions == true) == skip { return .unchanged }
+        if live.turnActive || live.pending != nil { return .busy }
+        let running = live.process?.process.isRunning == true && !live.stopping
+        live.record.skipPermissions = skip ? true : nil
+        persist()
+        publishSessions()
+        print("[sessions] \(id): permissions \(skip ? "skipped" : "auto mode")")
+        guard running else { return .saved }
+        restartProcess(live, note: skip ? "↻ Restarted Claude with permission checks skipped." : "↻ Restarted Claude in auto mode.")
+        return .restarting
+    }
+
     func editQueued(id: String, queueId: String, text: String) -> Bool {
         guard let live = sessions[id], let i = live.queue.firstIndex(where: { $0.id == queueId }) else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1150,7 +1171,8 @@ actor SessionManager {
         let generation = live.generation
         let resume = live.record.hasConversation
         let proc = ClaudeProcess(claudePath: claudePath, sessionId: live.record.claudeSessionId, resume: resume,
-                                 cwd: live.record.cwd, oauthToken: live.record.oauthToken)
+                                 cwd: live.record.cwd, oauthToken: live.record.oauthToken,
+                                 skipPermissions: live.record.skipPermissions == true)
         proc.setTelemetrySession(live.record.id)  // telemetry
         do {
             try proc.start(onExit: { _ in })
@@ -1386,7 +1408,7 @@ actor SessionManager {
     }
 
     /// Stop the process (not a crash: no backoff, no crash notice) and launch it again.
-    private func restartProcess(_ live: LiveSession) {
+    private func restartProcess(_ live: LiveSession, note: String = "↻ Restarted Claude to reload MCP servers.") {
         guard let proc = live.process, proc.process.isRunning else { return }
         live.stopping = true
         live.restartAfterTurn = false
@@ -1394,15 +1416,15 @@ actor SessionManager {
         let generation = live.generation
         clearDelivered(live, reason: "restart")
         publishSessions()
-        print("[sessions] \(id): restarting claude (MCP reload)")
+        print("[sessions] \(id): restarting claude (\(note))")
         proc.stop(grace: 5)
         Task {
             await Task.detached { proc.process.waitUntilExit() }.value
-            await self.relaunchAfterRestart(id: id, generation: generation)
+            await self.relaunchAfterRestart(id: id, generation: generation, note: note)
         }
     }
 
-    private func relaunchAfterRestart(id: String, generation: Int) {
+    private func relaunchAfterRestart(id: String, generation: Int, note: String) {
         guard let live = sessions[id], live.generation == generation, !live.deleted, !draining else { return }
         live.process = nil
         guard launch(live) else {
@@ -1410,7 +1432,7 @@ actor SessionManager {
             scheduleRestart(live, resumeTurn: false)
             return
         }
-        addTranscript(live, "↻ Restarted Claude to reload MCP servers.")
+        addTranscript(live, note)
         // With interrupted background tasks, their note is the next turn; queued messages follow it
         if !sendAfterLaunch(live, resume: nil, trigger: "tasks_interrupted") {
             setStatus(live, .idle)
@@ -2247,7 +2269,8 @@ actor SessionManager {
             notified: live.record.notified,
             peerTurn: live.turnActive ? live.peerTurn : nil,
             peerTurnPeer: live.turnActive && live.peerTurn != nil ? live.peerTurnPeer : nil,
-            backgroundTasks: background > 0 ? background : nil)
+            backgroundTasks: background > 0 ? background : nil,
+            skipPermissions: live.record.skipPermissions)
     }
 
     /// docs/design-claude-uplift.md → Session processes → Process state.
