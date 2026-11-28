@@ -53,7 +53,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         let sessionId = notification.request.content.userInfo["sessionId"] as? String
-        let viewing = sessionId != nil && sessionId == appState?.visibleSessionId
+        // A Bedrock key push has no session (""), so it always shows; refresh the drawer warning too.
+        if notification.request.content.userInfo["kind"] as? String == "bedrockKey" {
+            Task { @MainActor [weak self] in await self?.appState?.refreshBedrockKey() }
+        }
+        let viewing = sessionId?.isEmpty == false && sessionId == appState?.visibleSessionId
         completionHandler(viewing ? [] : [.banner, .sound, .list])
     }
 
@@ -64,7 +68,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         let sessionId = content.userInfo["sessionId"] as? String ?? ""
         let button = response.actionIdentifier
         guard button != UNNotificationDefaultActionIdentifier, button != UNNotificationDismissActionIdentifier else {
-            if !sessionId.isEmpty { DispatchQueue.main.async { self.appState?.openSessionRequest = sessionId } }
+            if content.userInfo["kind"] as? String == "bedrockKey" {
+                // Not a session's push (docs/plan-bedrock-key.md → Push tap): open Settings → Bedrock key
+                if button == UNNotificationDefaultActionIdentifier {
+                    DispatchQueue.main.async { self.appState?.openBedrockKeyRequest = true }
+                }
+            } else if !sessionId.isEmpty {
+                DispatchQueue.main.async { self.appState?.openSessionRequest = sessionId }
+            }
             completionHandler()
             return
         }

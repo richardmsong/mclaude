@@ -179,6 +179,9 @@ private final class LiveSession {
     var tasks: BackgroundTaskTracker
     /// Interrupted-tasks note for the process just launched, until it's sent
     var tasksNote: String?
+    /// A Bedrock key was installed while this session had no process: continue once it's up
+    /// (docs/plan-bedrock-key.md → Continuing failed sessions)
+    var continueAfterKey = false
     /// Main-thread thinking/text/tools of the current turn (docs/plan-watch-app.md → Live stream)
     var liveTurn = LiveTurn()
     var liveFlushScheduled = false
@@ -311,6 +314,9 @@ actor SessionManager {
     /// The message a mid-turn session gets after a server restart. It's hidden from the
     /// transcript (live and history): the restart must not show.
     static let restartResumeText = "The previous turn was interrupted by a server restart. Continue where you left off."
+    /// The message a session whose turn failed on an expired Bedrock key gets once a new key is
+    /// installed. Hidden like the restart resume (docs/plan-bedrock-key.md → Continuing failed sessions).
+    static let bedrockKeyResumeText = "The previous turn failed because the Bedrock API key had expired. A new key is installed, so continue where you left off."
     /// The message a mid-turn session gets after its process crashed. It's shown (crashes should be known).
     static let crashResumeText = "The previous turn was interrupted by a crash. Continue where you left off."
     /// Fixed start of the interrupted-background-tasks note (docs/design-claude-uplift.md → Background work)
@@ -334,11 +340,12 @@ actor SessionManager {
     }
 
     /// The text to show for a user line that may be (or contain) one of the server's hidden
-    /// messages: "" when all of it is hidden (the server-restart resume, the interrupted-tasks note,
-    /// or the two combined), the crash resume without its appended note, else `text` unchanged.
+    /// messages: "" when all of it is hidden (the server-restart or Bedrock-key resume, the
+    /// interrupted-tasks note, or a resume with the note), the crash resume without its appended note, else `text` unchanged.
     nonisolated static func visibleText(ofUserLine text: String) -> String {
-        if text == restartResumeText || text.hasPrefix(tasksNotePrefix) { return "" }
+        if text == restartResumeText || text == bedrockKeyResumeText || text.hasPrefix(tasksNotePrefix) { return "" }
         if text.hasPrefix(restartResumeText + tasksNoteSeparator + tasksNotePrefix) { return "" }
+        if text.hasPrefix(bedrockKeyResumeText + tasksNoteSeparator + tasksNotePrefix) { return "" }
         if text.hasPrefix(crashResumeText + tasksNoteSeparator + tasksNotePrefix) { return crashResumeText }
         return text
     }
@@ -353,15 +360,19 @@ actor SessionManager {
         }
     }
 
-    /// Right after a launch: send the mid-turn resume message and/or the interrupted-tasks note
-    /// as one message, which starts a turn. False when there was nothing to send.
+    /// Right after a launch: send the mid-turn resume message (or the Bedrock-key continue
+    /// message, when one is waiting) and/or the interrupted-tasks note as one message, which
+    /// starts a turn. False when there was nothing to send.
     @discardableResult
     private func sendAfterLaunch(_ live: LiveSession, resume: String?, trigger: String) -> Bool {
         let note = live.tasksNote
         live.tasksNote = nil
+        let keyResume = resume == nil && live.continueAfterKey
+        live.continueAfterKey = false
+        let resume = keyResume ? Self.bedrockKeyResumeText : resume
         guard let text = Self.messageAfterLaunch(resume: resume, note: note) else { return false }
         if note != nil { print("[sessions] \(live.record.id): background tasks were interrupted; telling Claude") }
-        let turn = startTurnSpan(live, trigger: resume == nil ? "tasks_interrupted" : trigger)  // telemetry
+        let turn = startTurnSpan(live, trigger: keyResume ? "bedrock_key" : resume == nil ? "tasks_interrupted" : trigger)  // telemetry
         live.process?.sendUserMessage(uuid: UUID().uuidString.lowercased(), content: text, traceparent: turn?.traceparent)  // telemetry: + traceparent
         setTurn(live, true)
         setStatus(live, .working)
@@ -375,6 +386,43 @@ actor SessionManager {
         guard launch(live) else { scheduleRestart(live, resumeTurn: midTurn); return }
         if midTurn { print("[sessions] \(live.record.id): was mid-turn when the server stopped; resuming") }
         sendAfterLaunch(live, resume: midTurn ? SessionManager.restartResumeText : nil, trigger: "server_restart")
+    }
+
+    // MARK: - Bedrock key (docs/plan-bedrock-key.md → Continuing failed sessions)
+
+    /// The newest event, skipping user messages, turn rows and subagent events, is a Bedrock auth
+    /// failure: a `.text` from model `<synthetic>` starting `AWS authentication failed`.
+    nonisolated static func endsOnBedrockAuthFailure(_ events: [SessionEvent]) -> Bool {
+        for e in events.reversed() where e.subagentInfo == nil {
+            if e.type == .user || (e.type == .system && e.durationMs != nil) { continue }
+            let text = (e.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return e.type == .text && e.model == "<synthetic>" && text.hasPrefix("AWS authentication failed")
+        }
+        return false
+    }
+
+    /// A session to continue after a key install: no turn running, no pending request, and its
+    /// last turn failed on the old key. (Sessions still in Claude's retries have a turn running.)
+    nonisolated static func continuesAfterBedrockKey(events: [SessionEvent], turnActive: Bool, pendingRequest: Bool) -> Bool {
+        !turnActive && !pendingRequest && endsOnBedrockAuthFailure(events)
+    }
+
+    /// A new key is installed: send every qualifying session the hidden continue message, ahead of
+    /// any queued messages (they drain after it as usual). A session without a running process
+    /// gets it once its process is up. Returns the ids continued.
+    func continueAfterBedrockKey() -> [String] {
+        guard !draining else { return [] }
+        var continued: [String] = []
+        for live in sessions.values.sorted(by: { $0.record.index < $1.record.index }) where !live.deleted {
+            guard Self.continuesAfterBedrockKey(events: live.events, turnActive: live.turnActive,
+                                                pendingRequest: live.pending != nil) else { continue }
+            live.continueAfterKey = true
+            continued.append(live.record.id)
+            guard let p = live.process, p.process.isRunning, !live.stopping else { continue }
+            sendAfterLaunch(live, resume: nil, trigger: "bedrock_key")   // sends the continue message now
+        }
+        if !continued.isEmpty { print("[sessions] Bedrock key installed; continuing \(continued.joined(separator: ", "))") }
+        return continued
     }
 
     // MARK: - Read state, peer turns and input time (docs/design-claude-uplift.md → Session order, read state and background work)

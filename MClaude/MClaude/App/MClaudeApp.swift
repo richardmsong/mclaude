@@ -45,6 +45,7 @@ struct MClaudeApp: App {
                         if let id = appState.visibleSessionId { appState.markReadIfUnread(id) }
                         guard appState.isSignedIn else { break }
                         appState.connectWebSocket()
+                        Task { await appState.refreshBedrockKey() }
                     case .background:
                         appState.scheduleBackgroundRefresh()
                         appState.saveTranscripts()

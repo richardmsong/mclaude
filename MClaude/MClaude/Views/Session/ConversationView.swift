@@ -149,6 +149,12 @@ struct ConversationView: View {
             items.append((id: "context-full", kind: .contextFull(state)))
         }
 
+        // The turn failed on an expired Bedrock key: offer Update key (docs/plan-bedrock-key.md →
+        // Bedrock key expired card). Can't show with Context full: the newest event is one or the other.
+        if !sessionWorking, pendingMessages.isEmpty, Self.bedrockKeyExpired(events) {
+            items.append((id: "bedrock-key-expired", kind: .bedrockKeyExpired))
+        }
+
         // A turn is running. Shown even when it has no visible output yet (e.g. Claude woke up
         // for a background-task notification), so queued messages have an obvious reason.
         if sessionWorking {
@@ -169,6 +175,7 @@ struct ConversationView: View {
         case pending(PendingMessage)
         case working
         case contextFull(ContextFullState)
+        case bedrockKeyExpired
         case queue([QueuedMessage], delivered: [QueuedMessage])
         case agentGroup(toolUse: SessionEvent, subEvents: [SessionEvent])
         /// Folded tool calls / results / narration (never nested).
@@ -513,6 +520,7 @@ struct ConversationView: View {
         case .pending: "pending"
         case .working: "working"
         case .contextFull: "context_full"
+        case .bedrockKeyExpired: "bedrock_key_expired"
         case .queue: "queue"
         case .agentGroup: "agent_group"
         case .workGroup: "work_group"
@@ -547,6 +555,8 @@ struct ConversationView: View {
             ContextFullCard(state: state,
                             onCompact: { onCompact?() },
                             onNewSession: { onNewSessionHere?() })
+        case .bedrockKeyExpired:
+            BedrockKeyExpiredCard()
         case .queue(let queued, let delivered):
             QueueGroupView(items: queued, delivered: delivered,
                            onEdit: { item, text in onEditQueued?(item, text) },
@@ -1679,6 +1689,26 @@ struct ConversationView: View {
             }
         }
         return full ? (triedCompact ? .compactFailed : .full) : nil
+    }
+
+    /// Bedrock key expired card: walking back from the newest event, skipping user messages and
+    /// turn rows, the first other event is the CLI's auth failure (model `<synthetic>`, text starting
+    /// "AWS authentication failed"). The same walk the server uses to continue the session.
+    static func bedrockKeyExpired(_ events: [SessionEvent]) -> Bool {
+        for e in events.reversed() where e.subagentInfo == nil {
+            switch e.type {
+            case .user:
+                continue
+            case .system where e.durationMs != nil:
+                continue
+            case .text:
+                let t = (e.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return e.model == "<synthetic>" && t.hasPrefix("AWS authentication failed")
+            default:
+                return false
+            }
+        }
+        return false
     }
 
     private static func isContextFullError(_ text: String?) -> Bool {
@@ -3147,6 +3177,37 @@ private struct ContextFullCard: View {
                 }
             }
             .padding(.top, 2)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .claudeCard(padding: 14)
+        .padding(.vertical, 8)
+    }
+}
+
+/// Bottom-of-transcript card when the turn failed on an expired Bedrock key
+/// (docs/plan-bedrock-key.md → Bedrock key expired card). Update key opens Settings → Bedrock key.
+private struct BedrockKeyExpiredCard: View {
+    @Environment(AppState.self) private var appState
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 7) {
+                Image(systemName: "key.horizontal")
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(Theme.danger)
+                Text("Bedrock key expired")
+                    .font(.claudeUISemibold)
+                    .foregroundStyle(Theme.textPrimary)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+            Text("Claude can't reach Bedrock until the key is updated. This session continues by itself once a new key is installed.")
+                .font(.claudeCaption)
+                .foregroundStyle(Theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Update key") { appState.openBedrockKeyRequest = true }
+                .buttonStyle(ClayCapsuleButtonStyle())
+                .padding(.top, 2)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .claudeCard(padding: 14)

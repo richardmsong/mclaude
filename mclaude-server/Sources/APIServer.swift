@@ -1132,6 +1132,39 @@ func buildRouter(monitor: SessionManager, broadcaster: WSBroadcaster, sessionSto
         return jsonObjectResponse(.ok, ["restarting": now, "afterTurn": later])
     }
 
+    // Bedrock key (laptop owner only, like MCP servers; docs/plan-bedrock-key.md → Endpoints).
+    // The key is never sent back.
+    let bedrockInstalls = BedrockKeyInstalls()
+    router.get("/bedrock/key") { request, _ in
+        if let denied = await mcpOwnerGuard(request) { return denied }
+        return jsonObjectResponse(.ok, BedrockKey.current().json)
+    }
+
+    router.put("/bedrock/key") { request, _ in
+        if let denied = await mcpOwnerGuard(request) { return denied }
+        let pasted = try await readJSONObject(request)?["key"] as? String ?? ""
+        let monitor = capturedMonitor
+        let outcome = await bedrockInstalls.run {
+            await BedrockKey.put(pasted, continueSessions: { await monitor.continueAfterBedrockKey() })
+        }
+        switch outcome {
+        case .notAKey:
+            return jsonObjectResponse(.badRequest, ["error": "That isn't a Bedrock API key. Copy the whole key from the AWS console, starting with bedrock-api-key-."])
+        case .alreadyExpired:
+            return jsonObjectResponse(.badRequest, ["error": "That key has already expired. Generate a new one."])
+        case .rejected(let m):
+            return jsonObjectResponse(.unprocessableContent, ["error": "Bedrock didn't accept the key: \(m)"])
+        case .unreachable(let m):
+            return jsonObjectResponse(.badGateway, ["error": "Couldn't reach Bedrock to check the key: \(m)"])
+        case .settingsError(let m):
+            return jsonObjectResponse(.internalServerError, ["error": "Couldn't update settings.json: \(m)"])
+        case .installed(let continued):
+            var body = BedrockKey.current().json
+            body["continued"] = continued
+            return jsonObjectResponse(.ok, body)
+        }
+    }
+
     // Peer messages (docs/plan-peer-messages.md). Visible like /usage: the caller must see :id
     // (owner or laptop owner). A PeerRef links a session only when the caller can see that one too.
     func canSeeSession(_ sessionId: String, _ userId: String) async -> Bool {

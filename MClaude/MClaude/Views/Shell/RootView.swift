@@ -13,6 +13,8 @@ struct RootView: View {
     @State private var showSystem = false
     @State private var showUsage = false
     @State private var showSettings = false
+    /// Settings opens on the Bedrock key screen (`openBedrockKeyRequest`).
+    @State private var settingsOnBedrockKey = false
     @State private var didAutoSelect = false
     @State private var isCreatingInProject = false
 
@@ -183,11 +185,14 @@ struct RootView: View {
         .sheet(isPresented: $showUsage) {
             UsageView()
         }
-        .sheet(isPresented: $showSettings) {
-            SettingsView()
+        .sheet(isPresented: $showSettings, onDismiss: { settingsOnBedrockKey = false }) {
+            SettingsView(openOnBedrockKey: settingsOnBedrockKey)
         }
         .onAppear {
             appState.connectWebSocket()
+            Task { await appState.refreshBedrockKey() }
+            // A push tapped before the shell existed (cold launch)
+            if appState.openBedrockKeyRequest { openBedrockKey() }
             #if DEBUG
             // Simulator validation: `defaults write com.rsong.mclaude.app MClaudeOpenSystemMap -bool YES`
             // opens the System map on launch.
@@ -201,6 +206,10 @@ struct RootView: View {
             didAutoSelect = true
             setDrawer(false)
             appState.openSessionRequest = nil
+        }
+        .onChange(of: appState.openBedrockKeyRequest) { _, requested in
+            // Drawer warning row, transcript card or a push tap: Settings → Bedrock key
+            if requested { openBedrockKey() }
         }
         .onChange(of: appState.findingFocus) { _, focus in
             // A System map event was tapped: show the Ops session; its conversation scrolls to the
@@ -262,6 +271,36 @@ struct RootView: View {
             view = v.superview
         }
         return false
+    }
+
+    /// Open Settings on the Bedrock key screen (docs/plan-bedrock-key.md): close the drawer and any
+    /// open sheet first. Sheets this view owns close through their flags; one a child presented
+    /// (Info, MCP servers, event detail…) is dismissed through UIKit.
+    private func openBedrockKey() {
+        appState.openBedrockKeyRequest = false
+        setDrawer(false)
+        showNewSession = false
+        showResume = false
+        showSystem = false
+        showUsage = false
+        showSettings = false
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(50))
+            if let root = Self.rootController, let presented = root.presentedViewController, !presented.isBeingDismissed {
+                root.dismiss(animated: true)
+            }
+            // Wait for the dismissal to finish (up to 2 s) before presenting Settings
+            for _ in 0..<40 where Self.rootController?.presentedViewController != nil {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            settingsOnBedrockKey = true
+            showSettings = true
+        }
+    }
+
+    private static var rootController: UIViewController? {
+        UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.keyWindow }.first?.rootViewController
     }
 
     private func setDrawer(_ open: Bool) {
