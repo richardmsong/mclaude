@@ -531,7 +531,7 @@ Added 2026-11-09 (Richard: peer-message traffic "reorders my entire recently upd
 
 Added 2026-11-08 (Richard). Sessions used to run with every permission check skipped, so a bad command or a prompt injection had full access to the Mac. They now run in Claude Code's **auto mode**. Routine actions (reading, editing, ordinary commands) run without asking. A classifier blocks risky ones, such as destructive git operations, sending secrets off the machine, or weakening security settings.
 
-- **Launch:** every managed session's Claude process starts with `--permission-mode auto` and `--permission-prompt-tool stdio`. AskUserQuestion and ExitPlanMode still reach the server as approval requests, as before. So does any tool that still asks the host for permission; it shows as "Allow <tool>?" with Approve/Cancel.
+- **Launch:** every managed session's Claude process starts with `--permission-mode auto` and `--permission-prompt-tool stdio`, unless the session skips permissions (Skipping permissions, below). AskUserQuestion and ExitPlanMode still reach the server as approval requests, as before. So does any tool that still asks the host for permission; it shows as "Allow <tool>?" with Approve/Cancel.
 - **A block is final.** In headless mode Claude Code never turns a block into a prompt. The call is denied, and Claude gets an error tool result: `Permission for this action was denied by the Claude Code auto mode classifier. Reason: [<rule>]. …` (or `The server-side auto mode classifier judged this action dangerous …`). Claude then tries a safer way, or stops and explains what it needs. Nothing on the server waits on a block, and the session's status doesn't change.
 - **Unblocking:** reply in the chat, e.g. "yes, force-push it". Claude's next attempt is judged with that explicit request in the transcript.
 - **Blocked card (app):** a tool result whose error text contains `auto mode classifier` shows as a **Blocked** card, not as a folded tool result.
@@ -541,6 +541,38 @@ Added 2026-11-08 (Richard). Sessions used to run with every permission check ski
   - A tool-result event that carries other, ordinary results too shows the Blocked card(s) and then those results as a normal tool-result block.
   - Live and in history alike, since the text is the same in the transcript file. PDF and Full Page exports show it the same way.
 - **Blocked push (server):** the first block in a turn sends a "Blocked" push (docs/spec-notifications.md → Pushes).
+
+### Skipping permissions
+
+Added 2026-11-27 (Richard: "an ability on mclaude to spin up dangerously skip permissions sessions using a toggle"). A session can opt out of auto mode and run with every permission check skipped, the way all sessions ran before 2026-11-08. Auto mode stays the default.
+
+- **Launch:** a session that skips permissions starts its Claude process with `--permission-mode bypassPermissions` (the same as `--dangerously-skip-permissions`) instead of `--permission-mode auto`. `--permission-prompt-tool stdio` stays, so AskUserQuestion and ExitPlanMode still reach the server as approval requests (verified with Claude Code 2.1.332), and so does any tool that still asks the host. There's no classifier, so such a session never gets a Blocked card or a Blocked push.
+- **Stored per session:** the server persists the choice with the session, so every later launch uses it: crash restarts, MCP restarts, `/clear`, a server restart and a process started on the first message.
+- **Wire:** sessions updates carry `"skipPermissions": true` on a session that skips permissions. The field is omitted otherwise.
+- **Create:** `POST /sessions` accepts an optional `"skipPermissions": true`. Missing or false means auto mode. The k8s runtime ignores it.
+- **Switch:** `POST /sessions/:id/permissions` with `{"skipPermissions": true|false}`. The ownership check is the same as rename.
+  - Same mode as now: nothing changes. Answers `{"status":"unchanged"}`.
+  - A turn running or a prompt pending: 409 `{"error":"Finish or stop the current turn first"}`, and nothing changes.
+  - Process running and idle: the mode is saved, then Claude restarts the same way as Restart Claude (stop, then resume the same conversation, then send any queued messages). The transcript gets `↻ Restarted Claude with permission checks skipped.` or `↻ Restarted Claude in auto mode.`. Answers `{"status":"restarting"}`.
+  - No process (stopped, In use, or waiting for its first message): the mode is saved and used at the next launch. Answers `{"status":"saved"}`.
+  - Unknown session, or a k8s session: 404.
+- **MCP `create_session`:** takes an optional `skipPermissions` boolean and passes it to `POST /sessions`. Omitted means auto mode.
+- **Other ways to create a session** (the header long-press, the Compact card's New session, the watch, resuming a transcript) always use auto mode.
+- **New Session sheet (app):** the project picker has a **Skip permissions** row at the top of its list, above Recent.
+  - It's a toggle row on the raised background: an `exclamationmark.shield` icon, "Skip permissions" (claude UI), and under it a muted footnote "Claude runs every tool without asking". The toggle tint is the danger colour.
+  - It starts off every time the sheet opens. It isn't remembered.
+  - While it's on, the icon is in the danger colour, and tapping a project creates the session with `"skipPermissions": true`.
+  - Search results show the row too, so the choice holds while searching.
+- **Marker (app):** a session that skips permissions shows an `exclamationmark.shield.fill` icon in the danger colour (11 pt) right after its name:
+  - in the drawer row, after the name (and after the Ops mark, if any);
+  - in the session header, after the name, inside the button that opens Info.
+  - Its accessibility label is "Permissions skipped".
+- **Info screen (app):** a **Permissions** card follows the Title card.
+  - Card title "Permissions". One row: the mode name, "Auto mode" or "Skipping permissions" (danger colour), and a toggle labelled "Skip permissions" with a danger tint. Under it, a muted footnote: auto mode reads "A classifier blocks risky actions", skipping reads "Claude runs every tool without asking".
+  - Turning the toggle **on** first asks for confirmation: a dialog "Skip permission checks?" with the message "Claude will restart and run every tool without asking, including destructive commands." and the buttons **Skip permissions** (destructive) and Cancel. Turning it **off** asks nothing.
+  - While the request runs, the toggle is disabled and a small spinner shows beside it. The toggle follows the session's `skipPermissions` from the sessions update. On success the app's session list updates right away.
+  - On a 409, the toggle goes back and the card shows "Finish or stop the current turn first" in danger caption. Any other failure shows "Couldn't change permissions". The message clears on the next change.
+  - The card is hidden for k8s sessions.
 
 ## Session titles and the Info screen
 
