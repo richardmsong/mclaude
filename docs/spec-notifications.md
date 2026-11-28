@@ -28,6 +28,7 @@ The server sends Apple push notifications to every registered device (the app re
 | `blocked` | The first auto-mode denial in a turn (docs/design-claude-uplift.md → Permissions (auto mode)). At most one per turn. | `Blocked: <tool> · <rule>`, or `Blocked: <tool>` with no rule name. | Reply · Mark read |
 | `ops` | The Ops service reports a finding (docs/plan-observability.md → Ops session), through `POST /push/notify`. | As sent by Ops. Title as sent. | Reply · Mark read when its session is on this server; otherwise none. |
 | `test` | `POST /push/test`. | `Test notification from mclaude-server` | none |
+| `bedrockKey` | The Bedrock key is 30 minutes from expiring, and again when it expires (docs/plan-bedrock-key.md → Expiry pushes). Not tied to a session: `sessionId` is `""`, thread and collapse id `mclaude-bedrock-key`. Tap opens Settings → Bedrock key. | As in that doc. Title as in that doc. | none |
 
 `question`, `plan` and `tool` are the "needs you" pushes: one per pending request. A peer turn never sends `finished`. A pending request in a peer turn still sends its needs-you push, because it makes the turn no longer quiet.
 
@@ -48,7 +49,7 @@ The server sends Apple push notifications to every registered device (the app re
 ```
 {"aps": {"alert": {"title": "...", "body": "..."}, "sound": "default",
          "thread-id": "<session id>", "category": "<category>"},
- "sessionId": "s12", "kind": "finished|question|plan|tool|blocked|ops|test",
+ "sessionId": "s12", "kind": "finished|question|plan|tool|blocked|ops|test|bedrockKey",
  "requestId": "<pending request id>",     // question, plan, tool
  "question": "<exact question text>"}     // question with one question
 ```

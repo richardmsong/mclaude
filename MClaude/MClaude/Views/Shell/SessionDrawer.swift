@@ -57,6 +57,7 @@ struct SessionDrawer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             brandRow
+            bedrockKeyRow
 
             drawerAction("New session", icon: "plus.bubble", tint: Theme.clay, semibold: true, action: onNewSession)
             drawerAction("Resume session", icon: "clock.arrow.circlepath", tint: Theme.textSecondary, semibold: false,
@@ -82,6 +83,8 @@ struct SessionDrawer: View {
         .overlay(alignment: .trailing) {
             Rectangle().fill(Theme.border).frame(width: 0.5).ignoresSafeArea()
         }
+        // Each open fetches the key's state; the row's time left is computed locally from expiresAt
+        .task { await appState.refreshBedrockKey() }
         .alert("Rename session", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $renameText)
             Button("Save") { saveRename() }
@@ -109,6 +112,40 @@ struct SessionDrawer: View {
         .padding(.horizontal, 20)
         .padding(.top, 14)
         .padding(.bottom, 14)
+    }
+
+    /// Bedrock key warning (docs/plan-bedrock-key.md → Drawer warning row): expired, or under an
+    /// hour left. Owner only (a non-owner's fetch is 403, so there's no state). Opens Settings on
+    /// the Bedrock key screen.
+    @ViewBuilder
+    private var bedrockKeyRow: some View {
+        if !appState.bedrockKeyForbidden, let key = appState.bedrockKey {
+            TimelineView(.periodic(from: .now, by: 15)) { context in
+                if let warning = BedrockKeyText.drawerWarning(key, now: context.date) {
+                    Button { appState.openBedrockKeyRequest = true } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "key.horizontal")
+                                .font(.system(size: 16, weight: .regular))
+                                .foregroundStyle(Theme.warning)
+                                .frame(width: 22)
+                            Text(warning.text)
+                                .font(.claudeUISemibold)
+                                .foregroundStyle(warning.color)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(Theme.textMuted)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 11)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(DrawerRowStyle(selected: false))
+                    .padding(.horizontal, 8)
+                    .accessibilityHint("Opens Settings to update the key")
+                }
+            }
+        }
     }
 
     private func drawerAction(_ title: String, icon: String, tint: Color, semibold: Bool,

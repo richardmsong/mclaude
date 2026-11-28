@@ -146,6 +146,18 @@ await pushNotifier.load()
 await monitor.setPushNotifier(pushNotifier)
 await monitor.start()
 
+// Bedrock key expiry pushes: checked every minute, owner's devices only (docs/plan-bedrock-key.md → Expiry pushes)
+let bedrockPushTask = Task {
+    var pushes = BedrockExpiryPushes()
+    while !Task.isCancelled {
+        for push in pushes.due(expiresAt: BedrockKey.current().expiresAt) {   // nil: missing or unrecognized
+            await pushNotifier.notify(title: push.title, body: push.body, sessionId: "", userId: await sessionStore.ownerUserId,
+                                      kind: .bedrockKey, thread: "mclaude-bedrock-key")
+        }
+        try? await Task.sleep(nanoseconds: 60_000_000_000)
+    }
+}
+
 // OpenTelemetry to the local collector, plus heartbeat gauges every 15 s (docs/plan-observability.md)  // telemetry
 Telemetry.shared.start()  // telemetry
 let telemetryHeartbeatTask = Task {  // telemetry

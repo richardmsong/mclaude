@@ -21,6 +21,17 @@ final class AppState {
     /// A System map event was tapped: open the Ops session and scroll to the card that delivered
     /// this finding (docs/plan-observability.md → Map screen → Events strip). Cleared once handled.
     var findingFocus: FindingFocus?
+    /// Open Settings on the Bedrock key screen (drawer row, transcript card, push tap). The shell
+    /// closes the drawer and any open sheet first, then clears it.
+    var openBedrockKeyRequest = false
+
+    // Bedrock key (docs/plan-bedrock-key.md → iOS app): the last known state, shared by the drawer
+    // row, Settings and the Bedrock key screen. Kept when a fetch fails.
+    private(set) var bedrockKey: BedrockKeyStatus?
+    /// `GET /bedrock/key` answered 403: not the laptop owner, so the row and warning are hidden.
+    private(set) var bedrockKeyForbidden = false
+    /// Why the last fetch failed (nil once one succeeds).
+    private(set) var bedrockKeyError: String?
     var visibleSessionId: String? {
         // Server-side read state (docs/design-claude-uplift.md → Session order, read state and
         // background work): a session shown with the app in front is read.
@@ -152,6 +163,35 @@ final class AppState {
         authToken = ""
         userName = ""
         userEmail = ""
+        bedrockKey = nil
+        bedrockKeyForbidden = false
+    }
+
+    // MARK: - Bedrock key (docs/plan-bedrock-key.md → iOS app)
+
+    /// Fetch the key's state: when the app becomes active, the drawer opens, Settings or the
+    /// Bedrock key screen appears. A failure keeps the last known state.
+    @MainActor func refreshBedrockKey() async {
+        guard isSignedIn else { return }
+        do {
+            bedrockKey = try await client.fetchBedrockKey()
+            bedrockKeyForbidden = false
+            bedrockKeyError = nil
+        } catch {
+            if McpText.isCancellation(error) { return }
+            if McpText.status(of: error) == 403 {
+                bedrockKeyForbidden = true
+                bedrockKey = nil
+            }
+            bedrockKeyError = McpText.message(for: error)
+        }
+    }
+
+    /// A key was installed: its state is the new current one.
+    @MainActor func bedrockKeyInstalled(_ status: BedrockKeyStatus) {
+        bedrockKey = status
+        bedrockKeyForbidden = false
+        bedrockKeyError = nil
     }
 
     /// `mclaude.queue.frame` for the open session, only when its queue or delivered ids change.  // telemetry

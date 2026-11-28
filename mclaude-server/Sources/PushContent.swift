@@ -2,7 +2,7 @@ import Foundation
 
 /// What goes into each push (docs/spec-notifications.md → Pushes, Bodies, Buttons).
 enum PushContent {
-    enum Kind: String { case finished, question, plan, tool, blocked, ops, test }
+    enum Kind: String { case finished, question, plan, tool, blocked, ops, test, bedrockKey }
 
     /// Notification categories the apps register (docs/spec-notifications.md → Buttons).
     enum Category {

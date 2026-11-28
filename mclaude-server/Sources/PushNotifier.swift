@@ -76,16 +76,18 @@ actor PushNotifier {
 
     /// Notify every registered device (optionally only the session owner's).
     /// `extra`: payload fields beside `sessionId` and `kind` (`requestId`, `question`).
+    /// `thread`: thread and collapse id when it isn't the session's (docs/plan-bedrock-key.md → Expiry pushes).
     func notify(title: String, body: String, sessionId: String, userId: String?,
-                kind: PushContent.Kind, category: String? = nil, extra: [String: String] = [:]) async {
+                kind: PushContent.Kind, category: String? = nil, extra: [String: String] = [:],
+                thread: String? = nil) async {
         guard isConfigured else { return }
-        var aps: [String: Any] = ["alert": ["title": title, "body": body], "sound": "default", "thread-id": sessionId]
+        var aps: [String: Any] = ["alert": ["title": title, "body": body], "sound": "default", "thread-id": thread ?? sessionId]
         if let category { aps["category"] = category }
         var payload: [String: Any] = ["aps": aps, "sessionId": sessionId, "kind": kind.rawValue]
         for (key, value) in extra { payload[key] = value }
         for device in targets(userId) {
             await send(to: device, payload: payload, pushType: "alert", priority: "10",
-                       collapseId: "mclaude-\(sessionId)", label: title)   // prunes dead tokens
+                       collapseId: thread ?? "mclaude-\(sessionId)", label: title)   // prunes dead tokens
         }
     }
 

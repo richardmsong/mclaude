@@ -1,5 +1,8 @@
 import SwiftUI
 
+/// Screens Settings can open on (`SettingsView(openOnBedrockKey:)`).
+enum SettingsRoute: Hashable { case bedrockKey }
+
 struct SettingsView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
@@ -10,11 +13,17 @@ struct SettingsView: View {
     @State private var signInError: String?
     /// `GET /mcp` answered 403: not the laptop owner, so the MCP servers row is hidden.
     @State private var mcpForbidden = false
+    @State private var path: [SettingsRoute]
+
+    /// `openOnBedrockKey`: start on the Bedrock key screen (drawer warning, transcript card, push tap).
+    init(openOnBedrockKey: Bool = false) {
+        _path = State(initialValue: openOnBedrockKey ? [.bedrockKey] : [])
+    }
 
     var body: some View {
         @Bindable var state = appState
 
-        NavigationStack {
+        NavigationStack(path: $path) {
             Form {
                 Section {
                     HStack {
@@ -153,6 +162,31 @@ struct SettingsView: View {
                 }
                 .listRowBackground(Theme.bgRaised)
 
+                // Bedrock key (docs/plan-bedrock-key.md → Settings row); hidden for a non-owner, like MCP servers
+                if !appState.bedrockKeyForbidden {
+                    Section {
+                        NavigationLink(value: SettingsRoute.bedrockKey) {
+                            HStack {
+                                Label {
+                                    Text("Bedrock key")
+                                } icon: {
+                                    Image(systemName: "key.horizontal")
+                                        .foregroundStyle(Theme.textSecondary)
+                                }
+                                Spacer()
+                                if let key = appState.bedrockKey {
+                                    TimelineView(.periodic(from: .now, by: 15)) { context in
+                                        let value = BedrockKeyText.settingsValue(key, now: context.date)
+                                        Text(value.text)
+                                            .foregroundStyle(value.color)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .listRowBackground(Theme.bgRaised)
+                }
+
                 if !mcpForbidden {
                     Section {
                         NavigationLink {
@@ -187,6 +221,11 @@ struct SettingsView: View {
             .background(Theme.bgPage)
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(for: SettingsRoute.self) { route in
+                switch route {
+                case .bedrockKey: BedrockKeyView()
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
@@ -198,11 +237,13 @@ struct SettingsView: View {
         .tint(Theme.clay)
         .presentationBackground(Theme.bgPage)
         .task {
+            async let bedrockKey: Void = appState.refreshBedrockKey()
             do {
                 _ = try await appState.client.fetchMcp()
             } catch {
                 if McpText.status(of: error) == 403 { mcpForbidden = true }
             }
+            await bedrockKey
         }
     }
 

@@ -518,13 +518,27 @@ public struct APIClient: Sendable {
         try await mcpCall("mcp/restart-all", method: "POST")
     }
 
+    // MARK: Bedrock key (docs/plan-bedrock-key.md → Server → Endpoints)
+    // Errors are `APIServerError` with the server's `error` text; 403: not the laptop owner.
+
+    /// The current key's state. Never the key itself.
+    public func fetchBedrockKey() async throws -> BedrockKeyStatus {
+        try await mcpCall("bedrock/key")
+    }
+
+    /// Check a pasted key with Bedrock, install it and continue the sessions that failed on the old
+    /// one. 400: not a key / already expired; 422: Bedrock rejected it; 502: Bedrock unreachable.
+    public func installBedrockKey(_ key: String) async throws -> BedrockKeyStatus {
+        try await mcpCall("bedrock/key", method: "PUT", body: ["key": .string(key)])
+    }
+
     private func mcpCall<T: Decodable>(_ path: String, method: String = "GET",
                                        body: [String: JSONValue]? = nil) async throws -> T {
         let data = try await mcpData(path, method: method, body: body)
         return try decoder.decode(T.self, from: data)
     }
 
-    /// Send an MCP request; throws `APIServerError` (with the server's `error` text) on non-2xx.
+    /// Send an MCP (or Bedrock key) request; throws `APIServerError` (with the server's `error` text) on non-2xx.
     private func mcpData(_ path: String, method: String = "GET", body: [String: JSONValue]? = nil) async throws -> Data {
         var request = authedRequest(url: config.baseURL.appendingPathComponent(path), method: method)
         // Claude's control requests take up to 15 s server-side; GET /mcp queries every session.
