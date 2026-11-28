@@ -71,6 +71,7 @@ struct ClaudeSession: Codable, Sendable {
     var peerTurn: String? = nil     // during a peer turn: display name of the peer that started it
     var peerTurnPeer: String? = nil // …and that peer's Claude session id, when resolved (the app shows its session name)
     var backgroundTasks: Int? = nil // background tasks still running; omitted when 0
+    var skipPermissions: Bool? = nil // launched with permission checks skipped; omitted otherwise
 }
 
 /// A background task Claude started (docs/design-claude-uplift.md → Background work).
@@ -133,6 +134,7 @@ struct CreateSessionRequest: Codable, Sendable {
     let token: String?
     let runtime: String?      // omitted (default: headless claude on this host) or "k8s"
     let name: String?         // custom display label (default: cwd basename)
+    let skipPermissions: Bool? // true: --permission-mode bypassPermissions (docs/design-claude-uplift.md → Skipping permissions)
 }
 
 // MARK: - Multi-user

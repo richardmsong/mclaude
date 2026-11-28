@@ -377,6 +377,15 @@ final class AppState {
         }
     }
 
+    /// Switch auto mode / skipped permissions (Info screen), then refresh the session right away.
+    func setSkipPermissions(id: String, skip: Bool) async throws {
+        try await client.setSkipPermissions(id: id, skip: skip)
+        if let fresh = try? await client.fetchSession(id: id),
+           let i = sessions.firstIndex(where: { $0.id == id }) {
+            sessions[i] = fresh
+        }
+    }
+
     // MARK: - End and resume (docs/design-claude-uplift.md → Drawer, Resume sheet)
 
     /// End a session. It leaves the list right away; the WebSocket update confirms it.

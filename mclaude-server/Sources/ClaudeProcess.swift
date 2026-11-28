@@ -25,14 +25,15 @@ final class ClaudeProcess: @unchecked Sendable {
 
     var pid: Int32 { process.processIdentifier }
 
-    init(claudePath: String, sessionId: String, resume: Bool, cwd: String, oauthToken: String?) {
+    init(claudePath: String, sessionId: String, resume: Bool, cwd: String, oauthToken: String?, skipPermissions: Bool = false) {
         var args = [
             "--print", "--verbose",
             "--output-format", "stream-json",
             "--input-format", "stream-json",
             "--include-partial-messages",
             "--replay-user-messages",
-            "--permission-mode", "auto",
+            // Skipping permissions: docs/design-claude-uplift.md → Skipping permissions
+            "--permission-mode", skipPermissions ? "bypassPermissions" : "auto",
             "--permission-prompt-tool", "stdio",
         ]
         args += resume ? ["--resume", sessionId] : ["--session-id", sessionId]

@@ -250,6 +250,19 @@ public struct APIClient: Sendable {
         try Self.requireSuccess(response)
     }
 
+    /// Switch a session between auto mode and skipped permissions; an idle running session
+    /// restarts into the new mode. Throws `APIError.http(409)` while a turn runs or a prompt is
+    /// pending (docs/design-claude-uplift.md → Skipping permissions → Switch).
+    public func setSkipPermissions(id: String, skip: Bool) async throws {
+        let url = config.baseURL.appendingPathComponent("sessions/\(id)/permissions")
+        var request = authedRequest(url: url, method: "POST")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct Body: Encodable { let skipPermissions: Bool }
+        request.httpBody = try JSONEncoder().encode(Body(skipPermissions: skip))
+        let (_, response) = try await observedData(for: request)
+        try Self.requireSuccess(response)
+    }
+
     /// Mark a session read on the server, for every device
     /// (docs/design-claude-uplift.md → Session order, read state and background work).
     public func markRead(id: String) async throws {
@@ -366,13 +379,15 @@ public struct APIClient: Sendable {
 
     /// Creates a session and returns its id (nil if the server didn't report one).
     @discardableResult
-    public func createSession(cwd: String) async throws -> String? {
+    /// `skipPermissions`: launch with permission checks skipped instead of auto mode
+    /// (docs/design-claude-uplift.md → Skipping permissions).
+    public func createSession(cwd: String, skipPermissions: Bool = false) async throws -> String? {
         let url = config.baseURL.appendingPathComponent("sessions")
         var request = authedRequest(url: url, method: "POST")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        struct Body: Encodable { let cwd: String }
-        request.httpBody = try JSONEncoder().encode(Body(cwd: cwd))
+        struct Body: Encodable { let cwd: String; let skipPermissions: Bool? }
+        request.httpBody = try JSONEncoder().encode(Body(cwd: cwd, skipPermissions: skipPermissions ? true : nil))
         let (data, _) = try await observedData(for: request)
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["id"] as? String
     }

@@ -377,6 +377,7 @@ private struct DrawerSessionRow: View {
                         .font(session.isUnread ? .claudeUISemibold : .claudeUI)
                         .foregroundStyle(session.isOps ? Theme.ops : Theme.textPrimary)
                         .lineLimit(1)
+                    if session.isSkippingPermissions { SkipPermissionsMark() }
                 }
                 TimelineView(.periodic(from: .now, by: 30)) { context in
                     Text([relativeTimeLabel(session.orderDate, now: context.date),
