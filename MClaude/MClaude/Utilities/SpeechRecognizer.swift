@@ -18,6 +18,22 @@ final class SpeechRecognizer {
     private var tapInstalled = false
     /// How waiting for the closing result ended, for telemetry (VoiceProbe).
     private var finalizeHow = "done"
+    /// The latest partial result of this press (Ops F-69).
+    private var lastPartial = ""
+
+    /// The closing result can drop words the partials had: "What is the human body so weird?"
+    /// came back final as "The human body so weird" (Ops F-69). When every word of the final text
+    /// appears, in order, in the latest partial and the partial has more words, keep the partial.
+    static func keepingDroppedWords(final: String, lastPartial: String) -> String {
+        func words(_ s: String) -> [String] {
+            s.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" }).map(String.init)
+        }
+        let f = words(final), p = words(lastPartial)
+        guard p.count > f.count else { return final }   // an empty final keeps the partial too
+        var i = 0
+        for w in p where i < f.count && w == f[i] { i += 1 }
+        return i == f.count ? lastPartial : final
+    }
 
     func requestPermission() async -> Bool {
         let speechStatus = await withCheckedContinuation { cont in
@@ -93,6 +109,7 @@ final class SpeechRecognizer {
         }
 
         transcript = ""
+        lastPartial = ""
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         request.addsPunctuation = true
@@ -116,9 +133,15 @@ final class SpeechRecognizer {
         recognitionTask = speechRecognizer.recognitionTask(with: request) { [weak self] result, error in
             guard let self else { return }
             if let result {
-                self.transcript = result.bestTranscription.formattedString
+                let text = result.bestTranscription.formattedString
+                if result.isFinal {
+                    self.transcript = Self.keepingDroppedWords(final: text, lastPartial: self.lastPartial)
+                } else {
+                    self.transcript = text
+                    self.lastPartial = text
+                }
                 let segments = result.bestTranscription.segments
-                VoiceProbe.shared.result(text: self.transcript, isFinal: result.isFinal,   // telemetry
+                VoiceProbe.shared.result(text: text, isFinal: result.isFinal,   // telemetry
                                          utteranceEnd: result.speechRecognitionMetadata != nil,
                                          segments: segments.count, firstTimestamp: segments.first?.timestamp)
                 if result.isFinal {
