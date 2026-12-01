@@ -1043,17 +1043,36 @@ WHERE ServiceName IN {{svcs:Array(String)}} AND MetricName = 'system.filesystem.
   AND Attributes['state'] = 'free' AND TimeUnix > now() - INTERVAL 5 MINUTE
 """
 
+# A stall that is iOS starting the keyboard, not app work (Ops F-57, F-70): every main-thread stack
+# sample waits in a Foundation lock under a UIKit gesture handler, the only MClaude frame is main()
+# (called by dyld), and the keyboard's will_show came after the stall started. Tapping the composer
+# makes UIKit wait for the keyboard and input session synchronously, sometimes for over a second.
+# A stall with any other MClaude frame on any sample still triggers.
+KEYBOARD_START_COND = r"""(
+    notEmpty(JSONExtractArrayRaw(full_body, 'main_stack_samples'))
+    AND arrayAll(x -> match(x, '^\\["libsystem_kernel\\.dylib\\+0x[0-9a-f]+","libsystem_pthread\\.dylib\\+0x[0-9a-f]+","Foundation\\+')
+                      AND position(x, '"Gestures+') > 0
+                      AND countSubstrings(x, '"MClaude+') = 1
+                      AND match(x, '"MClaude\\+0x[0-9a-f]+","dyld\\+0x[0-9a-f]+"\\]$'),
+                 JSONExtractArrayRaw(full_body, 'main_stack_samples'))
+    AND arrayExists(k -> JSONExtractString(k, 'event') = 'will_show'
+                         AND parseDateTime64BestEffortOrZero(JSONExtractString(k, 't'), 3)
+                             >= parseDateTime64BestEffortOrZero(JSONExtractString(full_body, 'stall_started_at'), 3),
+                    JSONExtractArrayRaw(full_body, 'recent_keyboard')))"""
+
 Q_TRIGGER_LOGS = f"""
 SELECT tns, svc, name, trace_id, span_id, sid, attrs, body FROM (
     SELECT toUnixTimestamp64Nano(Timestamp) AS tns, ServiceName AS svc, {EV_EXPR} AS name, TraceId AS trace_id,
-           SpanId AS span_id, {SID_LOG} AS sid, LogAttributes AS attrs, substring(Body, 1, 300) AS body
+           SpanId AS span_id, {SID_LOG} AS sid, LogAttributes AS attrs, substring(Body, 1, 300) AS body,
+           Body AS full_body
     FROM otel_logs
     WHERE {window_cond('Timestamp')} AND ServiceName IN {{svcs:Array(String)}} AND {LIVE_COND}
 )
 WHERE {NOT_OPS} AND (
        (svc IN {{phone:Array(String)}} AND (
             name = '{EV_RULE}'
-            OR (name = '{EV_STALL}' AND toFloat64OrZero(attrs['duration_ms']) >= {{stall_ms:Float64}})
+            OR (name = '{EV_STALL}' AND toFloat64OrZero(attrs['duration_ms']) >= {{stall_ms:Float64}}
+                AND NOT {KEYBOARD_START_COND})
             OR name IN ('{EV_EXCEPTION}', '{EV_CRASH}', '{EV_UNCLEAN}')))
     OR (svc IN {{server:Array(String)}} AND (
             (name = '{EV_EXITED}' AND (attrs['mclaude.expected'] = 'false' OR attrs['expected'] = 'false'))
