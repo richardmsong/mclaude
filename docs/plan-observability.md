@@ -384,9 +384,11 @@ Decided by Richard, 2026-11-08: all four. Only live data counts, using the same 
 | Kind | Records |
 |---|---|
 | `rule` | `mclaude.rule.broken` (composer_desync, transcript_misaligned, transcript_blank, transcript_jump, any future rule) |
-| `stall` | `mclaude.app.stall` with `duration_ms` ≥ 1000 |
+| `stall` | `mclaude.app.stall` with `duration_ms` ≥ 1000, except iOS keyboard start-up (below) |
 | `crash` | `mclaude.app.exception`, `mclaude.app.crash`, `mclaude.app.unclean_exit`; `mclaude.process.exited` with `mclaude.expected` = false; `mclaude.process.restart_scheduled`; server request spans with a 5xx status |
 | `model` | Claude Code `api_error` events, and errored `claude_code.llm_request` spans |
+
+A stall that is iOS starting the keyboard doesn't trigger (Ops F-57, F-70). To count as one, every main-thread stack sample must wait in a Foundation lock (`libsystem_kernel` → `libsystem_pthread` → `Foundation` at the top) under a UIKit gesture handler (a `Gestures` frame). The only MClaude frame on it must be `main()`, the one called by `dyld`. The record's `recent_keyboard` must also have a `will_show` at or after `stall_started_at`. Tapping the composer makes UIKit wait synchronously for the keyboard and its input session, sometimes for over a second. These samples show no app work to fix. A stall with any other MClaude frame on any sample, or with no samples (builds before 172), still triggers. The map still counts these stalls.
 
 Plus one metric-based trigger, kind `host`: the Mac's data volume has under 5 GB free (`system.filesystem.usage`, state `free`), at most one finding per hour. On 2026-11-08 the disk filled up and took OrbStack and the whole stack down with no warning.
 
