@@ -2,14 +2,25 @@ import Charts
 import SwiftUI
 
 /// Usage page (docs/design-claude-uplift.md → Usage page): tokens and estimated list-price cost for
-/// all Claude Code use on the laptop, in calendar windows (today, this week, this month).
+/// all Claude Code use on the laptop, in calendar windows (today, this week, this month, lifetime).
 struct UsageView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
 
     enum Window: String, CaseIterable, Identifiable {
-        case today = "Today", week = "This week", month = "This month"
+        case today = "Today", week = "This week", month = "This month", lifetime = "Lifetime"
         var id: String { rawValue }
+    }
+
+    /// Bar size of the chart: days for this week / this month; Lifetime picks from its span.
+    enum Bucket {
+        case day, week, month
+        var title: String {
+            switch self { case .day: "By day"; case .week: "By week"; case .month: "By month" }
+        }
+        var component: Calendar.Component {
+            switch self { case .day: .day; case .week: .weekOfYear; case .month: .month }
+        }
     }
 
     private enum LoadState: Equatable { case loading, loaded, failed(String) }
@@ -31,12 +42,34 @@ struct UsageView: View {
         return f
     }
 
+    /// The first day with any recorded usage.
+    private var firstUsageDay: Date? {
+        summary?.days.first.flatMap { Self.dayFormatter(calendar).date(from: $0.date) }
+    }
+
     /// First day of the window, in the phone's calendar.
     private func start(of window: Window, now: Date = Date()) -> Date {
         switch window {
         case .today: return calendar.startOfDay(for: now)
         case .week: return calendar.dateInterval(of: .weekOfYear, for: now)?.start ?? calendar.startOfDay(for: now)
         case .month: return calendar.dateInterval(of: .month, for: now)?.start ?? calendar.startOfDay(for: now)
+        case .lifetime: return firstUsageDay ?? calendar.startOfDay(for: now)
+        }
+    }
+
+    private var bucket: Bucket {
+        guard window == .lifetime else { return .day }
+        let today = calendar.startOfDay(for: Date())
+        let span = (calendar.dateComponents([.day], from: start(of: .lifetime), to: today).day ?? 0) + 1
+        return span <= 62 ? .day : span <= 182 ? .week : .month
+    }
+
+    /// Start of the bucket (day, calendar week or month) holding `date`.
+    private func bucketStart(_ date: Date, _ bucket: Bucket) -> Date {
+        switch bucket {
+        case .day: return calendar.startOfDay(for: date)
+        case .week: return calendar.dateInterval(of: .weekOfYear, for: date)?.start ?? calendar.startOfDay(for: date)
+        case .month: return calendar.dateInterval(of: .month, for: date)?.start ?? calendar.startOfDay(for: date)
         }
     }
 
@@ -55,17 +88,22 @@ struct UsageView: View {
             .sorted { ($0.usage.costUSD, $0.usage.totalTokens, $1.name) > ($1.usage.costUSD, $1.usage.totalTokens, $0.name) }
     }
 
-    /// One bar per day of the window through today (zero-usage days included).
-    private var chartDays: [(date: Date, usage: UsageTotals)] {
+    /// One bar per bucket of the window through today (empty buckets included).
+    private func chartBuckets(_ bucket: Bucket) -> [(date: Date, usage: UsageTotals)] {
         let f = Self.dayFormatter(calendar)
-        let byDate = Dictionary(windowDays.map { ($0.date, $0.total) }, uniquingKeysWith: +)
+        var sums: [Date: UsageTotals] = [:]
+        for day in windowDays {
+            guard let d = f.date(from: day.date) else { continue }
+            let key = bucketStart(d, bucket)
+            sums[key] = (sums[key] ?? UsageTotals()) + day.total
+        }
         var out: [(Date, UsageTotals)] = []
-        var day = start(of: window)
-        let today = calendar.startOfDay(for: Date())
-        while day <= today {
-            out.append((day, byDate[f.string(from: day)] ?? UsageTotals()))
-            guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
-            day = next
+        var cur = bucketStart(start(of: window), bucket)
+        let last = bucketStart(Date(), bucket)
+        while cur <= last {
+            out.append((cur, sums[cur] ?? UsageTotals()))
+            guard let next = calendar.date(byAdding: bucket.component, value: 1, to: cur) else { break }
+            cur = next
         }
         return out
     }
@@ -147,7 +185,15 @@ struct UsageView: View {
     private var totalsCard: some View {
         let t = totals
         return VStack(alignment: .leading, spacing: 12) {
-            cardTitle(window.rawValue)
+            HStack {
+                cardTitle(window.rawValue)
+                Spacer()
+                if window == .lifetime, let first = firstUsageDay {
+                    Text("Since \(first.formatted(.dateTime.month(.abbreviated).day().year()))")
+                        .font(.claudeFootnote)
+                        .foregroundStyle(Theme.textMuted)
+                }
+            }
             HStack(alignment: .firstTextBaseline) {
                 Text(SessionInfoView.tokens(t.totalTokens))
                     .font(.system(size: 30, weight: .regular, design: .serif))
@@ -177,31 +223,61 @@ struct UsageView: View {
         .claudeCard()
     }
 
+    private func bucketLabel(_ date: Date, _ bucket: Bucket) -> String {
+        switch bucket {
+        case .day: return date.formatted(.dateTime.month(.abbreviated).day())
+        case .week: return "Week of \(date.formatted(.dateTime.month(.abbreviated).day()))"
+        case .month: return date.formatted(.dateTime.month(.abbreviated).year())
+        }
+    }
+
+    /// Axis labels: every bar while few, then a stride that keeps them legible.
+    private func axisStride(_ count: Int, _ bucket: Bucket) -> Int {
+        switch bucket {
+        case .day: return count <= 10 ? 1 : count <= 31 ? 5 : 10
+        case .week: return count <= 6 ? 1 : count <= 13 ? 2 : 4
+        case .month: return count <= 6 ? 1 : count <= 12 ? 2 : count <= 24 ? 3 : 6
+        }
+    }
+
+    private func axisFormat(_ bucket: Bucket, crossesYear: Bool) -> Date.FormatStyle {
+        switch bucket {
+        case .day: return window == .week ? .dateTime.weekday(.narrow) : .dateTime.day()
+        case .week: return .dateTime.month(.abbreviated).day()
+        case .month: return crossesYear ? .dateTime.month(.abbreviated).year(.twoDigits) : .dateTime.month(.abbreviated)
+        }
+    }
+
     private var chartCard: some View {
-        let days = chartDays
-        let selected = selectedDay.flatMap { sel in days.first { calendar.isDate($0.date, inSameDayAs: sel) } }
+        let bucket = self.bucket
+        let days = chartBuckets(bucket)
+        let selected = selectedDay.flatMap { sel in
+            let key = bucketStart(sel, bucket)
+            return days.first { $0.date == key }
+        }
+        let crossesYear = days.first.map { calendar.component(.year, from: $0.date) }
+            != days.last.map { calendar.component(.year, from: $0.date) }
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                cardTitle("By day")
+                cardTitle(bucket.title)
                 Spacer()
                 if let selected {
-                    Text("\(selected.date.formatted(.dateTime.month(.abbreviated).day())): \(SessionInfoView.cost(selected.usage.costUSD)) · \(SessionInfoView.tokens(selected.usage.totalTokens)) tokens")
+                    Text("\(bucketLabel(selected.date, bucket)): \(SessionInfoView.cost(selected.usage.costUSD)) · \(SessionInfoView.tokens(selected.usage.totalTokens)) tokens")
                         .font(.claudeFootnote)
                         .monospacedDigit()
                         .foregroundStyle(Theme.textSecondary)
                 }
             }
             Chart(days, id: \.date) { day in
-                BarMark(x: .value("Day", day.date, unit: .day), y: .value("Cost", day.usage.costUSD))
-                    .foregroundStyle(selected == nil || calendar.isDate(day.date, inSameDayAs: selected!.date)
+                BarMark(x: .value("Day", day.date, unit: bucket.component), y: .value("Cost", day.usage.costUSD))
+                    .foregroundStyle(selected == nil || day.date == selected!.date
                                      ? Theme.clay : Theme.clay.opacity(0.35))
                     .cornerRadius(3)
             }
             .chartXSelection(value: $selectedDay)
             .chartXAxis {
-                AxisMarks(values: .stride(by: .day, count: days.count <= 10 ? 1 : 5)) { _ in
-                    AxisValueLabel(format: window == .week ? .dateTime.weekday(.narrow) : .dateTime.day(),
-                                   centered: true)
+                AxisMarks(values: .stride(by: bucket.component, count: axisStride(days.count, bucket))) { _ in
+                    AxisValueLabel(format: axisFormat(bucket, crossesYear: crossesYear), centered: true)
                         .foregroundStyle(Theme.textMuted)
                 }
             }
@@ -291,10 +367,9 @@ struct UsageView: View {
 
     private func load() async {
         if summary == nil { loadState = .loading }
-        let from = min(start(of: .week), start(of: .month))
         do {
-            summary = try await appState.client.fetchUsageSummary(
-                from: Self.dayFormatter(calendar).string(from: from), timeZone: calendar.timeZone)
+            // Every recorded day: each window, Lifetime included, is filtered from this one response
+            summary = try await appState.client.fetchUsageSummary(from: "all", timeZone: calendar.timeZone)
             loadState = .loaded
         } catch {
             if case APIError.http(404) = error {

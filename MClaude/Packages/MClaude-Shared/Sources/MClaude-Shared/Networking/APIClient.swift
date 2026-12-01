@@ -409,7 +409,8 @@ public struct APIClient: Sendable {
         return try decoder.decode(PeerThread.self, from: data)
     }
 
-    /// Daily usage from `from` (yyyy-MM-dd in `timeZone`) through today, for the Usage page.
+    /// Daily usage from `from` (yyyy-MM-dd in `timeZone`, or "all" for every recorded day) through today,
+    /// for the Usage page.
     public func fetchUsageSummary(from: String, timeZone: TimeZone) async throws -> UsageSummary {
         var components = URLComponents(url: config.baseURL.appendingPathComponent("usage/summary"),
                                        resolvingAgainstBaseURL: false)!

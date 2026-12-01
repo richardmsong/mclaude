@@ -165,6 +165,9 @@ enum UsagePricing {
 /// `*/<session>/subagents/*.jsonl`) for `GET /usage/summary`. Each file is parsed once into compact
 /// per-message records, cached by (path, size, mtime); a request re-reads only changed files (just
 /// the appended part when a file grew) and aggregates in the caller's time zone. Its own actor, so scans never block SessionManager.
+///
+/// With a `ledgerPath`, every counted record is also kept in a JSONL ledger, so usage outlives a
+/// deleted transcript: summaries use the ledger overlaid with the live transcripts (live wins by id).
 actor UsageIndex {
     struct FileEntry: Sendable {
         var size: Int
@@ -178,17 +181,29 @@ actor UsageIndex {
     private let projectsDir: String
     private var cache: [String: FileEntry] = [:]
     private var refreshing: Task<Void, Never>?
+    /// Ledger records overlaid with the live ones; nil when the cache or ledger changed since.
+    private var merged: [UsageRecord]?
+
+    private let ledgerPath: String?
+    /// Last ledger line per message id (records normalized as stored).
+    private var ledger: [String: UsageRecord] = [:]
+    private var ledgerLoaded = false
+    /// The ledger couldn't be read: serve from transcripts alone and leave the file be.
+    private var ledgerDisabled = false
+    /// The file's last line is unterminated (a crash mid-append): the next append starts a new line.
+    private var ledgerNeedsNewline = false
 
     /// Files parsed by the last refresh (for tests and logging).
     private(set) var lastParsedCount = 0
 
-    init(projectsDir: String = ClaudePaths.projectsDir) {
+    init(projectsDir: String = ClaudePaths.projectsDir, ledgerPath: String? = nil) {
         self.projectsDir = projectsDir
+        self.ledgerPath = ledgerPath
     }
 
     func summary(timeZone: TimeZone, from: Date, now: Date = Date()) async -> UsageSummary {
         await refresh()
-        return Self.summarize(records: dedupedRecords(), timeZone: timeZone, from: from, now: now)
+        return Self.summarize(records: mergedRecords(), timeZone: timeZone, from: from, now: now)
     }
 
     /// Re-parse new or changed files (concurrent callers share one refresh).
@@ -201,6 +216,7 @@ actor UsageIndex {
     }
 
     private func rescan() async {
+        loadLedgerIfNeeded()
         let paths = Self.transcriptPaths(projectsDir: projectsDir)
         var stale: [(path: String, size: Int, mtime: Date, prior: FileEntry?)] = []
         var present = Set<String>()
@@ -215,7 +231,10 @@ actor UsageIndex {
             // Transcripts are append-only: a file that grew is read from where the last parse stopped.
             stale.append((path, size, mtime, hit.flatMap { $0.size <= size ? $0 : nil }))
         }
-        for path in cache.keys where !present.contains(path) { cache.removeValue(forKey: path) }
+        for path in cache.keys where !present.contains(path) {
+            cache.removeValue(forKey: path)
+            merged = nil
+        }
         lastParsedCount = stale.count
         guard !stale.isEmpty else { return }
         let parsed = await withTaskGroup(of: (String, FileEntry).self) { group in
@@ -232,6 +251,25 @@ actor UsageIndex {
             return out
         }
         for (path, entry) in parsed { cache[path] = entry }
+        let live = dedupedRecords()
+        updateLedger(live: live)
+        merged = overlay(live)
+    }
+
+    /// The ledger overlaid with every live record (live wins by id); ledger-only ids are messages
+    /// whose transcripts are gone.
+    private func mergedRecords() -> [UsageRecord] {
+        if let merged { return merged }
+        let all = overlay(dedupedRecords())
+        merged = all
+        return all
+    }
+
+    private func overlay(_ live: [UsageRecord]) -> [UsageRecord] {
+        guard !ledger.isEmpty else { return live }
+        var byId = ledger
+        for r in live { byId[r.id] = r }
+        return Array(byId.values)
     }
 
     /// Every cached record, deduped by message id across files, with its project resolved.
@@ -251,6 +289,129 @@ actor UsageIndex {
             }
         }
         return Array(byId.values)
+    }
+
+    // MARK: - Ledger
+
+    /// One ledger line, with short keys to keep the file small.
+    struct LedgerLine: Codable {
+        let i: String       // message id
+        let t: Double       // epoch seconds, millisecond precision
+        let m: String       // canonical model
+        let p: String       // provider
+        let j: String       // project
+        let `in`: Int
+        let out: Int
+        let cr: Int
+        let cw: Int
+        let cw1: Int
+
+        init(_ r: UsageRecord) {
+            i = r.id
+            t = Self.epochMillis(r.timestamp)
+            m = r.model; p = r.provider; j = r.project ?? "unknown"
+            `in` = r.inputTokens; out = r.outputTokens
+            cr = r.cacheReadTokens; cw = r.cacheWriteTokens; cw1 = r.cacheWrite1hTokens
+        }
+
+        var record: UsageRecord {
+            UsageRecord(id: i, timestamp: Date(timeIntervalSince1970: t), model: m, provider: p, project: j,
+                        inputTokens: `in`, outputTokens: out, cacheReadTokens: cr,
+                        cacheWriteTokens: cw, cacheWrite1hTokens: cw1)
+        }
+
+        static func epochMillis(_ d: Date) -> Double { (d.timeIntervalSince1970 * 1000).rounded() / 1000 }
+    }
+
+    /// `r` as it reads back from the ledger (timestamp to the millisecond), so an unchanged
+    /// record compares equal to its stored copy.
+    static func ledgerNormalized(_ r: UsageRecord) -> UsageRecord { LedgerLine(r).record }
+
+    /// Ledger text -> last record per id, the number of non-empty lines, and whether it ends mid-line.
+    static func parseLedger(_ data: Data) -> (records: [String: UsageRecord], lines: Int, unterminated: Bool) {
+        var records: [String: UsageRecord] = [:]
+        var lines = 0
+        let decoder = JSONDecoder()
+        for line in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
+            lines += 1
+            guard let l = try? decoder.decode(LedgerLine.self, from: Data(line)) else { continue }
+            records[l.i] = l.record
+        }
+        return (records, lines, data.last.map { $0 != 0x0A } ?? false)
+    }
+
+    private func loadLedgerIfNeeded() {
+        guard !ledgerLoaded, let ledgerPath else { return }
+        ledgerLoaded = true
+        guard FileManager.default.fileExists(atPath: ledgerPath) else { return }
+        let data: Data
+        do {
+            data = try Data(contentsOf: URL(fileURLWithPath: ledgerPath))
+        } catch {
+            print("[usage] can't read the ledger \(ledgerPath): \(error.localizedDescription); using transcripts alone")
+            ledgerDisabled = true
+            return
+        }
+        let parsed = Self.parseLedger(data)
+        ledger = parsed.records
+        ledgerNeedsNewline = parsed.unterminated
+        merged = nil
+        // (Not when nothing parsed: an unrecognized file is left as it is.)
+        if !ledger.isEmpty, Double(parsed.lines) > 1.5 * Double(ledger.count) { compactLedger(path: ledgerPath, lines: parsed.lines) }
+    }
+
+    /// Rewrite the ledger with one line per id (temp file + rename, so a crash leaves the old one).
+    private func compactLedger(path: String, lines: Int) {
+        let encoder = JSONEncoder()
+        var out = Data()
+        for r in ledger.values.sorted(by: { $0.timestamp < $1.timestamp }) {
+            guard let line = try? encoder.encode(LedgerLine(r)) else { continue }
+            out.append(line)
+            out.append(0x0A)
+        }
+        let temp = (path as NSString).deletingLastPathComponent + "/.\((path as NSString).lastPathComponent).compacting"
+        do {
+            try out.write(to: URL(fileURLWithPath: temp))
+            guard rename(temp, path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            ledgerNeedsNewline = false
+            print("[usage] compacted the ledger: \(lines) lines -> \(ledger.count)")
+        } catch {
+            try? FileManager.default.removeItem(atPath: temp)
+            print("[usage] can't compact the ledger \(path): \(error.localizedDescription)")
+        }
+    }
+
+    /// Append every live record that's new or changed since its last ledger line.
+    private func updateLedger(live: [UsageRecord]) {
+        guard let ledgerPath, !ledgerDisabled else { return }
+        let changed = live.map(Self.ledgerNormalized).filter { ledger[$0.id] != $0 }
+        guard !changed.isEmpty else { return }
+        let encoder = JSONEncoder()
+        var out = Data()
+        if ledgerNeedsNewline { out.append(0x0A) }
+        for r in changed.sorted(by: { $0.timestamp < $1.timestamp }) {
+            guard let line = try? encoder.encode(LedgerLine(r)) else { continue }
+            out.append(line)
+            out.append(0x0A)
+        }
+        do {
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: ledgerPath) {
+                try fm.createDirectory(atPath: (ledgerPath as NSString).deletingLastPathComponent,
+                                       withIntermediateDirectories: true)
+                guard fm.createFile(atPath: ledgerPath, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
+            }
+            let fh = try FileHandle(forWritingTo: URL(fileURLWithPath: ledgerPath))
+            defer { try? fh.close() }
+            _ = try fh.seekToEnd()
+            try fh.write(contentsOf: out)
+        } catch {
+            // Not recorded in memory either, so the next refresh that parses something retries.
+            print("[usage] can't write the ledger \(ledgerPath): \(error.localizedDescription)")
+            return
+        }
+        ledgerNeedsNewline = false
+        for r in changed { ledger[r.id] = r }
     }
 
     /// The project a session started in: for a subagent file, its parent transcript's first cwd;
@@ -490,10 +651,9 @@ actor UsageIndex {
     enum QueryError: Error, Equatable { case badTimeZone, badFrom }
 
     static let defaultLookbackDays = 31
-    static let maxLookbackDays = 400
 
-    /// `tz` (IANA id, default the server's zone) and `from` (yyyy-MM-dd in tz, default 31 days ago,
-    /// at most 400 days back) -> the zone and the instant the range starts.
+    /// `tz` (IANA id, default the server's zone) and `from` (yyyy-MM-dd in tz with no lower limit,
+    /// or `all` for every recorded day; default 31 days ago) -> the zone and the instant the range starts.
     static func parseQuery(tz: String?, from: String?, now: Date = Date()) -> Result<(TimeZone, Date), QueryError> {
         let zone: TimeZone
         if let tz, !tz.isEmpty {
@@ -503,10 +663,10 @@ actor UsageIndex {
             zone = .current
         }
         let cal = calendar(zone)
-        let startOfToday = cal.startOfDay(for: now)
-        let earliest = cal.date(byAdding: .day, value: -maxLookbackDays, to: startOfToday)!
-        var start: Date
-        if let from, !from.isEmpty {
+        let start: Date
+        if from == "all" {
+            start = .distantPast
+        } else if let from, !from.isEmpty {
             let parts = from.split(separator: "-", omittingEmptySubsequences: false)
             guard parts.count == 3, parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
                   let y = Int(parts[0]), let m = Int(parts[1]), let d = Int(parts[2]),
@@ -516,9 +676,8 @@ actor UsageIndex {
             else { return .failure(.badFrom) }
             start = cal.startOfDay(for: date)
         } else {
-            start = cal.date(byAdding: .day, value: -defaultLookbackDays, to: startOfToday)!
+            start = cal.date(byAdding: .day, value: -defaultLookbackDays, to: cal.startOfDay(for: now))!
         }
-        start = max(start, earliest)
         return .success((zone, start))
     }
 }
