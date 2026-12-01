@@ -436,12 +436,16 @@ struct SessionInfoView: View {
         switch n {
         case ..<1_000: return "\(n)"
         case ..<1_000_000: return String(format: n < 10_000 ? "%.1fK" : "%.0fK", Double(n) / 1_000)
-        default: return String(format: "%.2fM", Double(n) / 1_000_000)
+        case ..<1_000_000_000: return String(format: "%.2fM", Double(n) / 1_000_000)
+        default: return String(format: "%.2fB", Double(n) / 1_000_000_000)
         }
     }
 
     static func cost(_ usd: Double) -> String {
-        usd < 0.01 ? "<$0.01" : String(format: "$%.2f", usd)
+        if usd < 0.01 { return "<$0.01" }
+        if usd < 1_000 { return String(format: "$%.2f", usd) }
+        // Lifetime totals: "$2,564.44"
+        return "$" + usd.formatted(.number.grouping(.automatic).precision(.fractionLength(2)).locale(Locale(identifier: "en_US")))
     }
 
     /// "us.anthropic.claude-opus-4-6-v1:0" → "claude-opus-4-6"

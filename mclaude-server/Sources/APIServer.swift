@@ -56,7 +56,7 @@ func parseByteRange(_ header: String, size: Int) -> ClosedRange<Int>? {
     return start...min(end, size - 1)
 }
 
-func buildRouter(monitor: SessionManager, broadcaster: WSBroadcaster, sessionStore: SessionStore? = nil, k8s: K8sSessionManager? = nil, push: PushNotifier? = nil) -> Router<BasicWebSocketRequestContext> {
+func buildRouter(monitor: SessionManager, broadcaster: WSBroadcaster, sessionStore: SessionStore? = nil, k8s: K8sSessionManager? = nil, push: PushNotifier? = nil, usageIndex: UsageIndex = UsageIndex()) -> Router<BasicWebSocketRequestContext> {
     let router = Router(context: BasicWebSocketRequestContext.self)
     router.add(middleware: TelemetryMiddleware())  // telemetry: a server span per request (before any route)
     let capturedMonitor = monitor
@@ -754,8 +754,8 @@ func buildRouter(monitor: SessionManager, broadcaster: WSBroadcaster, sessionSto
     }
 
     // Usage page: per-day tokens and list-price cost by model and project, from every transcript
-    // on this laptop. Owner only (like /transcripts); anyone else gets no days.
-    let usageIndex = UsageIndex()
+    // on this laptop (plus the usage ledger, see UsageIndex). Owner only (like /transcripts);
+    // anyone else gets no days.
     router.get("/usage/summary") { request, _ in
         guard let userId = await requireAuth(request: request) else { return unauthorized }
         let encoder = JSONEncoder()

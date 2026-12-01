@@ -246,8 +246,15 @@ let healthTask = Task {
 // (docs/plan-watch-app.md → Server → Talk).
 Task { _ = await SpeechModel.shared.locale() }
 
-// Build single router for HTTP + WebSocket
-let router = buildRouter(monitor: monitor, broadcaster: broadcaster, sessionStore: sessionStore, k8s: k8sManager, push: pushNotifier)
+// Transparent APFS compression of idle transcripts: first run 10 minutes after start, then daily
+// (docs/design-claude-uplift.md → Usage page → Transcript compression).
+let transcriptCompressor = TranscriptCompressor()
+await transcriptCompressor.start()
+
+// Build single router for HTTP + WebSocket. The usage ledger keeps Lifetime usage after
+// transcripts are deleted (docs/design-claude-uplift.md → Usage page → Ledger).
+let router = buildRouter(monitor: monitor, broadcaster: broadcaster, sessionStore: sessionStore, k8s: k8sManager, push: pushNotifier,
+                         usageIndex: UsageIndex(ledgerPath: "\(stateDir)/usage-ledger.jsonl"))
 
 // Check for TLS certs
 let certsDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("mclaude-certs")

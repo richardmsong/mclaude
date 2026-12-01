@@ -274,12 +274,23 @@ final class UsageIndexTests: XCTestCase {
         XCTAssertEqual(UsageIndex.parseQuery(tz: "UTC", from: "2026-13-01", now: now).failure, .badFrom)
         XCTAssertEqual(UsageIndex.parseQuery(tz: "UTC", from: "2026-02-30", now: now).failure, .badFrom)
         XCTAssertEqual(UsageIndex.parseQuery(tz: "UTC", from: "yesterday", now: now).failure, .badFrom)
+        XCTAssertEqual(UsageIndex.parseQuery(tz: "UTC", from: "ALL", now: now).failure, .badFrom)
         guard case .success(let (_, def)) = UsageIndex.parseQuery(tz: "UTC", from: nil, now: now),
-              case .success(let (_, clamped)) = UsageIndex.parseQuery(tz: "UTC", from: "2020-01-01", now: now),
+              case .success(let (_, old)) = UsageIndex.parseQuery(tz: "UTC", from: "2020-01-01", now: now),
+              case .success(let (_, all)) = UsageIndex.parseQuery(tz: "America/New_York", from: "all", now: now),
               case .success(let (zone, _)) = UsageIndex.parseQuery(tz: nil, from: nil, now: now) else { return XCTFail() }
-        XCTAssertEqual(def, date("2026-10-04T00:00:00Z"))
-        XCTAssertEqual(clamped, date("2025-09-30T00:00:00Z"))   // 400 days back
+        XCTAssertEqual(def, date("2026-10-04T00:00:00Z"))       // missing: 31 days
+        XCTAssertEqual(old, date("2020-01-01T00:00:00Z"))       // a date has no lower limit
+        XCTAssertEqual(all, .distantPast)
         XCTAssertEqual(zone, TimeZone.current)
+    }
+
+    func testFromAllReturnsEveryRecordedDay() {
+        let now = date("2026-11-04T12:00:00Z")
+        guard case .success(let (zone, start)) = UsageIndex.parseQuery(tz: "UTC", from: "all", now: now) else { return XCTFail() }
+        let records = [record(output: 1, ts: date("2019-03-01T10:00:00Z")), record(output: 2, ts: date("2026-11-04T10:00:00Z"))]
+        let s = UsageIndex.summarize(records: records, timeZone: zone, from: start, now: now)
+        XCTAssertEqual(s.days.map(\.date), ["2019-03-01", "2026-11-04"])
     }
 
     // MARK: - Index
@@ -327,6 +338,121 @@ final class UsageIndexTests: XCTestCase {
         try FileManager.default.removeItem(atPath: path)
         s = await index.summary(timeZone: utc, from: distantPast, now: now)
         XCTAssertEqual(s.days, [])
+    }
+
+    // MARK: - Ledger
+
+    private var ledgerPath: String { "\(dir!)/state/usage-ledger.jsonl" }
+    private let now = ISO8601DateFormatter().date(from: "2026-11-05T00:00:00Z")!
+
+    private func ledgerLines() -> [String] {
+        ((try? String(contentsOfFile: ledgerPath, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+    }
+
+    private func outputTokens(_ index: UsageIndex) async -> Int? {
+        let s = await index.summary(timeZone: utc, from: distantPast, now: now)
+        return s.days.isEmpty ? nil : s.days.reduce(0) { $0 + ($1.byModel["claude-opus-5-5"]?.outputTokens ?? 0) }
+    }
+
+    func testLedgerKeepsUsageOfDeletedTranscript() async throws {
+        let projects = "\(dir!)/projects"
+        try FileManager.default.createDirectory(atPath: projects, withIntermediateDirectories: true)
+        let keep = "projects/-proj/keep.jsonl", gone = "projects/-proj/gone.jsonl"
+        write(keep, [assistant(id: "k1", ts: "2026-11-04T10:00:00.123Z", output: 1)])
+        let gonePath = write(gone, [
+            line(["type": "user", "cwd": "/Users/me/work/other", "message": ["content": "hi"]]),
+            assistant(id: "g1", ts: "2026-11-03T10:00:00.456Z", cwd: nil, output: 10),
+        ])
+        let first = UsageIndex(projectsDir: projects, ledgerPath: ledgerPath)
+        let total = await outputTokens(first)
+        XCTAssertEqual(total, 11)
+        XCTAssertEqual(ledgerLines().count, 2)
+
+        try FileManager.default.removeItem(atPath: gonePath)
+        let second = UsageIndex(projectsDir: projects, ledgerPath: ledgerPath)
+        let s = await second.summary(timeZone: utc, from: distantPast, now: now)
+        XCTAssertEqual(s.days.map(\.date), ["2026-11-03", "2026-11-04"])
+        XCTAssertEqual(s.days[0].byProject["other"]?.outputTokens, 10)   // project kept as resolved
+        XCTAssertEqual(s.days[1].byProject["proj"]?.outputTokens, 1)
+        // Re-reading unchanged transcripts appends nothing (timestamps round-trip exactly)
+        XCTAssertEqual(ledgerLines().count, 2)
+        // ...and the first index (whose cache still has the file) drops nothing either
+        let again = await outputTokens(first)
+        XCTAssertEqual(again, 11)
+    }
+
+    func testLedgerUpdatesChangedRecordWithoutDoubleCounting() async throws {
+        let projects = "\(dir!)/projects"
+        let path = write("projects/-proj/s.jsonl", [assistant(id: "m1", ts: "2026-11-04T10:00:00Z", output: 1)])
+        let index = UsageIndex(projectsDir: projects, ledgerPath: ledgerPath)
+        var total = await outputTokens(index)
+        XCTAssertEqual(total, 1)
+
+        // The same message's later content-block line carries the final output count
+        let fh = try XCTUnwrap(FileHandle(forWritingAtPath: path))
+        fh.seekToEndOfFile()
+        fh.write(Data((assistant(id: "m1", ts: "2026-11-04T10:00:03Z", output: 7) + "\n").utf8))
+        try fh.close()
+        total = await outputTokens(index)
+        XCTAssertEqual(total, 7)
+        XCTAssertEqual(ledgerLines().count, 2)   // appended, not rewritten
+
+        try FileManager.default.removeItem(atPath: path)
+        let fresh = UsageIndex(projectsDir: projects, ledgerPath: ledgerPath)
+        total = await outputTokens(fresh)
+        XCTAssertEqual(total, 7)                 // last line wins
+    }
+
+    func testLedgerCompactsWhenMostLinesAreStale() async throws {
+        try FileManager.default.createDirectory(atPath: "\(dir!)/state", withIntermediateDirectories: true)
+        func entry(_ id: String, _ out: Int) -> String {
+            #"{"i":"\#(id)","t":1793872800.5,"m":"claude-opus-5-5","p":"anthropic","j":"proj","in":0,"out":\#(out),"cr":0,"cw":0,"cw1":0}"#
+        }
+        let lines = [entry("a", 1), entry("a", 2), entry("b", 5), entry("a", 3), entry("a", 4)]
+        FileManager.default.createFile(atPath: ledgerPath, contents: Data((lines.joined(separator: "\n") + "\n").utf8))
+        let index = UsageIndex(projectsDir: "\(dir!)/no-projects", ledgerPath: ledgerPath)
+        let total = await outputTokens(index)
+        XCTAssertEqual(total, 9)                 // a's last line (4) + b (5)
+        XCTAssertEqual(ledgerLines().count, 2)   // 5 lines > 1.5 x 2 ids: rewritten
+        let reread = UsageIndex.parseLedger(try Data(contentsOf: URL(fileURLWithPath: ledgerPath)))
+        XCTAssertEqual(reread.records["a"]?.outputTokens, 4)
+        XCTAssertEqual(reread.records["b"]?.outputTokens, 5)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: "\(dir!)/state/.usage-ledger.jsonl.compacting"))
+
+        // 3 lines for 2 ids is under the threshold: left as it is
+        FileManager.default.createFile(atPath: ledgerPath, contents: Data(([entry("a", 1), entry("a", 2), entry("b", 5)]
+            .joined(separator: "\n") + "\n").utf8))
+        _ = await outputTokens(UsageIndex(projectsDir: "\(dir!)/no-projects", ledgerPath: ledgerPath))
+        XCTAssertEqual(ledgerLines().count, 3)
+    }
+
+    func testUnterminatedOrGarbledLedgerLinesAreSkipped() async throws {
+        try FileManager.default.createDirectory(atPath: "\(dir!)/state", withIntermediateDirectories: true)
+        let good = #"{"i":"old","t":1793872800,"m":"claude-opus-5-5","p":"anthropic","j":"proj","in":0,"out":3,"cr":0,"cw":0,"cw1":0}"#
+        FileManager.default.createFile(atPath: ledgerPath, contents: Data((good + "\nnot json\n{\"i\":\"half").utf8))
+        write("projects/-proj/s.jsonl", [assistant(id: "m1", ts: "2026-11-04T10:00:00Z", output: 1)])
+        let index = UsageIndex(projectsDir: "\(dir!)/projects", ledgerPath: ledgerPath)
+        let total = await outputTokens(index)
+        XCTAssertEqual(total, 4)
+        // The new record went on a line of its own, after the partial one
+        let reread = UsageIndex.parseLedger(try Data(contentsOf: URL(fileURLWithPath: ledgerPath)))
+        XCTAssertEqual(Set(reread.records.keys), ["old", "m1"])
+    }
+
+    func testUnreadableLedgerFallsBackToTranscripts() async throws {
+        // A directory where the ledger file should be: it can be neither read nor written
+        try FileManager.default.createDirectory(atPath: ledgerPath, withIntermediateDirectories: true)
+        write("projects/-proj/s.jsonl", [assistant(id: "m1", ts: "2026-11-04T10:00:00Z", output: 2)])
+        let index = UsageIndex(projectsDir: "\(dir!)/projects", ledgerPath: ledgerPath)
+        let total = await outputTokens(index)
+        XCTAssertEqual(total, 2)
+
+        // A ledger in a directory that can't be created: appends fail, summaries still work
+        let blocker = "\(dir!)/blocker"
+        FileManager.default.createFile(atPath: blocker, contents: Data("x".utf8))
+        let unwritable = UsageIndex(projectsDir: "\(dir!)/projects", ledgerPath: "\(blocker)/usage-ledger.jsonl")
+        let total2 = await outputTokens(unwritable)
+        XCTAssertEqual(total2, 2)
     }
 
     func testIncrementalParseOfAppendAndFullParseOfRewrite() throws {
