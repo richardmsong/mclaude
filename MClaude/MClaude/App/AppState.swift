@@ -21,12 +21,12 @@ final class AppState {
     /// A System map event was tapped: open the Ops session and scroll to the card that delivered
     /// this finding (docs/plan-observability.md → Map screen → Events strip). Cleared once handled.
     var findingFocus: FindingFocus?
-    /// Open Settings on the Bedrock key screen (drawer row, transcript card, push tap). The shell
+    /// Open Settings on the Claude backend screen (drawer row, transcript card, push tap). The shell
     /// closes the drawer and any open sheet first, then clears it.
     var openBedrockKeyRequest = false
 
-    // Bedrock key (docs/plan-bedrock-key.md → iOS app): the last known state, shared by the drawer
-    // row, Settings and the Bedrock key screen. Kept when a fetch fails.
+    // Claude backend and Bedrock key (docs/plan-bedrock-key.md → iOS app): the last known state,
+    // shared by the drawer row, Settings and the Claude backend screen. Kept when a fetch fails.
     private(set) var bedrockKey: BedrockKeyStatus?
     /// `GET /bedrock/key` answered 403: not the laptop owner, so the row and warning are hidden.
     private(set) var bedrockKeyForbidden = false
@@ -169,8 +169,8 @@ final class AppState {
 
     // MARK: - Bedrock key (docs/plan-bedrock-key.md → iOS app)
 
-    /// Fetch the key's state: when the app becomes active, the drawer opens, Settings or the
-    /// Bedrock key screen appears. A failure keeps the last known state.
+    /// Fetch the backend and key state: when the app becomes active, the drawer opens, Settings or
+    /// the Claude backend screen appears. A failure keeps the last known state.
     @MainActor func refreshBedrockKey() async {
         guard isSignedIn else { return }
         do {
@@ -187,7 +187,7 @@ final class AppState {
         }
     }
 
-    /// A key was installed: its state is the new current one.
+    /// A key was installed or the backend switched: the `PUT`'s state is the new current one.
     @MainActor func bedrockKeyInstalled(_ status: BedrockKeyStatus) {
         bedrockKey = status
         bedrockKeyForbidden = false

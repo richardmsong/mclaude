@@ -519,7 +519,7 @@ public struct APIClient: Sendable {
         try await mcpCall("mcp/restart-all", method: "POST")
     }
 
-    // MARK: Bedrock key (docs/plan-bedrock-key.md → Server → Endpoints)
+    // MARK: Claude backend and Bedrock key (docs/plan-bedrock-key.md → Server → Endpoints)
     // Errors are `APIServerError` with the server's `error` text; 403: not the laptop owner.
 
     /// The current key's state. Never the key itself.
@@ -531,6 +531,13 @@ public struct APIClient: Sendable {
     /// one. 400: not a key / already expired; 422: Bedrock rejected it; 502: Bedrock unreachable.
     public func installBedrockKey(_ key: String) async throws -> BedrockKeyStatus {
         try await mcpCall("bedrock/key", method: "PUT", body: ["key": .string(key)])
+    }
+
+    /// Switch the laptop-wide Claude backend; the sessions that failed on an expired key are continued
+    /// when switching to the subscription. 400: bad value; 409: no/expired key, or the Mac isn't
+    /// signed in to a subscription; 500: settings.json couldn't be updated.
+    public func setClaudeBackend(_ backend: BedrockKeyStatus.Backend) async throws -> BedrockKeyStatus {
+        try await mcpCall("claude/backend", method: "PUT", body: ["backend": .string(backend.rawValue)])
     }
 
     private func mcpCall<T: Decodable>(_ path: String, method: String = "GET",

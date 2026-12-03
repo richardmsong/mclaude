@@ -15,7 +15,7 @@ struct SettingsView: View {
     @State private var mcpForbidden = false
     @State private var path: [SettingsRoute]
 
-    /// `openOnBedrockKey`: start on the Bedrock key screen (drawer warning, transcript card, push tap).
+    /// `openOnBedrockKey`: start on the Claude backend screen (drawer warning, transcript card, push tap).
     init(openOnBedrockKey: Bool = false) {
         _path = State(initialValue: openOnBedrockKey ? [.bedrockKey] : [])
     }
@@ -162,23 +162,28 @@ struct SettingsView: View {
                 }
                 .listRowBackground(Theme.bgRaised)
 
-                // Bedrock key (docs/plan-bedrock-key.md → Settings row); hidden for a non-owner, like MCP servers
+                // Claude backend (docs/plan-bedrock-key.md → Settings row); hidden for a non-owner, like MCP servers
                 if !appState.bedrockKeyForbidden {
                     Section {
                         NavigationLink(value: SettingsRoute.bedrockKey) {
                             HStack {
                                 Label {
-                                    Text("Bedrock key")
+                                    Text("Claude backend")
                                 } icon: {
                                     Image(systemName: "key.horizontal")
                                         .foregroundStyle(Theme.textSecondary)
                                 }
                                 Spacer()
                                 if let key = appState.bedrockKey {
+                                    // `Subscription`, or `Bedrock · ` and the key's state in its colour
                                     TimelineView(.periodic(from: .now, by: 15)) { context in
-                                        let value = BedrockKeyText.settingsValue(key, now: context.date)
-                                        Text(value.text)
-                                            .foregroundStyle(value.color)
+                                        if let value = BedrockKeyText.settingsValue(key, now: context.date) {
+                                            Text("Bedrock · ").foregroundStyle(Theme.textMuted)
+                                                + Text(value.text).foregroundStyle(value.color)
+                                        } else {
+                                            Text("Subscription")
+                                                .foregroundStyle(Theme.textMuted)
+                                        }
                                     }
                                 }
                             }

@@ -69,7 +69,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         let button = response.actionIdentifier
         guard button != UNNotificationDefaultActionIdentifier, button != UNNotificationDismissActionIdentifier else {
             if content.userInfo["kind"] as? String == "bedrockKey" {
-                // Not a session's push (docs/plan-bedrock-key.md → Push tap): open Settings → Bedrock key
+                // Not a session's push (docs/plan-bedrock-key.md → Push tap): open Settings → Claude backend
                 if button == UNNotificationDefaultActionIdentifier {
                     DispatchQueue.main.async { self.appState?.openBedrockKeyRequest = true }
                 }

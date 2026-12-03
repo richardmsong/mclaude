@@ -3185,7 +3185,7 @@ private struct ContextFullCard: View {
 }
 
 /// Bottom-of-transcript card when the turn failed on an expired Bedrock key
-/// (docs/plan-bedrock-key.md → Bedrock key expired card). Update key opens Settings → Bedrock key.
+/// (docs/plan-bedrock-key.md → Bedrock key expired card). Update key opens Settings → Claude backend.
 private struct BedrockKeyExpiredCard: View {
     @Environment(AppState.self) private var appState
 
@@ -3201,7 +3201,7 @@ private struct BedrockKeyExpiredCard: View {
             }
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isHeader)
-            Text("Claude can't reach Bedrock until the key is updated. This session continues by itself once a new key is installed.")
+            Text("Claude can't reach Bedrock until the key is updated. This session continues by itself once a new key is installed or you switch to the subscription.")
                 .font(.claudeCaption)
                 .foregroundStyle(Theme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)

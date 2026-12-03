@@ -114,9 +114,9 @@ struct SessionDrawer: View {
         .padding(.bottom, 14)
     }
 
-    /// Bedrock key warning (docs/plan-bedrock-key.md → Drawer warning row): expired, or under an
-    /// hour left. Owner only (a non-owner's fetch is 403, so there's no state). Opens Settings on
-    /// the Bedrock key screen.
+    /// Bedrock key warning (docs/plan-bedrock-key.md → Drawer warning row): on the Bedrock backend
+    /// only, expired or under an hour left. Owner only (a non-owner's fetch is 403, so there's no
+    /// state). Opens Settings on the Claude backend screen.
     @ViewBuilder
     private var bedrockKeyRow: some View {
         if !appState.bedrockKeyForbidden, let key = appState.bedrockKey {

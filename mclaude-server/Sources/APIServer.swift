@@ -1135,9 +1135,42 @@ func buildRouter(monitor: SessionManager, broadcaster: WSBroadcaster, sessionSto
     // Bedrock key (laptop owner only, like MCP servers; docs/plan-bedrock-key.md → Endpoints).
     // The key is never sent back.
     let bedrockInstalls = BedrockKeyInstalls()
+    @Sendable func bedrockBody() -> [String: Any] {
+        var body = BedrockKey.current().json
+        body["subscriptionSignedIn"] = BedrockKey.subscriptionSignedIn()
+        return body
+    }
     router.get("/bedrock/key") { request, _ in
         if let denied = await mcpOwnerGuard(request) { return denied }
-        return jsonObjectResponse(.ok, BedrockKey.current().json)
+        return jsonObjectResponse(.ok, bedrockBody())
+    }
+
+    router.put("/claude/backend") { request, _ in
+        if let denied = await mcpOwnerGuard(request) { return denied }
+        guard let raw = try await readJSONObject(request)?["backend"] as? String,
+              let backend = BedrockKey.Backend(rawValue: raw) else {
+            return jsonObjectResponse(.badRequest, ["error": "backend must be bedrock or subscription"])
+        }
+        let monitor = capturedMonitor
+        let outcome = await bedrockInstalls.run {   // serialized with key installs
+            await BedrockKey.switchBackend(to: backend, continueSessions: {
+                await monitor.continueAfterBedrockKey(text: SessionManager.subscriptionResumeText)
+            })
+        }
+        switch outcome {
+        case .noKey:
+            return jsonObjectResponse(.conflict, ["error": "No Bedrock key is installed. Paste a key below to use Bedrock."])
+        case .keyExpired:
+            return jsonObjectResponse(.conflict, ["error": "The Bedrock key has expired. Paste a new key below to use Bedrock."])
+        case .notSignedIn:
+            return jsonObjectResponse(.conflict, ["error": "This Mac isn't signed in to a Claude subscription. Stay on Bedrock, or sign in to Claude Code on the Mac."])
+        case .settingsError(let m):
+            return jsonObjectResponse(.internalServerError, ["error": "Couldn't update settings.json: \(m)"])
+        case .switched(let continued):
+            var body = bedrockBody()
+            body["continued"] = continued
+            return jsonObjectResponse(.ok, body)
+        }
     }
 
     router.put("/bedrock/key") { request, _ in
@@ -1158,9 +1191,10 @@ func buildRouter(monitor: SessionManager, broadcaster: WSBroadcaster, sessionSto
             return jsonObjectResponse(.badGateway, ["error": "Couldn't reach Bedrock to check the key: \(m)"])
         case .settingsError(let m):
             return jsonObjectResponse(.internalServerError, ["error": "Couldn't update settings.json: \(m)"])
-        case .installed(let continued):
-            var body = BedrockKey.current().json
+        case .installed(let continued, let switched):
+            var body = bedrockBody()
             body["continued"] = continued
+            body["switched"] = switched
             return jsonObjectResponse(.ok, body)
         }
     }
