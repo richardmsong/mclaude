@@ -4,7 +4,7 @@
 
 Every Claude process on the laptop, including every MClaude session, reaches Claude through one of two **backends**:
 
-- **Subscription:** the laptop's Claude Code sign-in to an Anthropic subscription (or a session's own OAuth token).
+- **Subscription:** the laptop's Claude Code sign-in to an Anthropic subscription, or a session's own Claude OAuth token. A session's token is passed to Claude only when it is one (it starts `sk-ant-oat`). The app's own MClaude session token (`mcs_…`), which sessions may carry from when they were created, is never passed: the Anthropic API rejects it with `401 Invalid bearer token`, so such a session uses the laptop's sign-in.
 - **Bedrock:** Amazon Bedrock with a **short-term Bedrock API key**. The key lives in `~/.claude/settings.json` → `env.AWS_BEARER_TOKEN_BEDROCK`. A short-term key lasts at most 12 hours. When it expires, every turn in every session on Bedrock fails.
 
 The backend is `env.CLAUDE_CODE_USE_BEDROCK` in the same file, so it's laptop-wide: it applies to terminal sessions too. MClaude lets Richard switch it from the phone. Switching to the subscription keeps the Bedrock key in the file, so switching back is one tap while the key is still valid.
