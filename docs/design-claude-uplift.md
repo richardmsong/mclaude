@@ -172,7 +172,7 @@ Rules:
 - **Session list empty state:** centred serif line, e.g. "What should we work on?", plus a clay "New session" capsule.
 - **Settings:** an inset grouped list on the page bg, with raised-bg rows and no system grey.
 - **MCP servers:** the session ••• menu has an **MCP servers** item after Info, and Settings has an **MCP servers** row. Both are specified in `docs/plan-mcp-servers.md`.
-- **Bedrock key:** Settings has a **Bedrock key** row above MCP servers. The drawer shows a warning row below the brand row when the key has expired or has under an hour left. A turn that failed on an expired key ends with a **Bedrock key expired** card. All three are specified in `docs/plan-bedrock-key.md`.
+- **Claude backend and Bedrock key:** Settings has a **Claude backend** row above MCP servers, whose screen switches between the subscription and Bedrock and installs a Bedrock key. On Bedrock, the drawer shows a warning row below the brand row when the key has expired or has under an hour left. A turn that failed on an expired key ends with a **Bedrock key expired** card. All three are specified in `docs/plan-bedrock-key.md`.
 - **ANSI/terminal colours** in tool output: remap to a warm palette that reads on both themes.
 
 ## Work groups and thinking

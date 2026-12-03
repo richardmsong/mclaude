@@ -5,6 +5,7 @@ import Foundation
 /// never cached. The key itself is never logged, printed or returned.
 enum BedrockKey {
     static let envName = "AWS_BEARER_TOKEN_BEDROCK"
+    static let backendEnvName = "CLAUDE_CODE_USE_BEDROCK"
     static let prefix = "bedrock-api-key-"
     static let defaultRegion = "us-east-1"
     static let checkModel = "us.anthropic.claude-haiku-4-5-20251001-v1%3A0"   // …:0, path-encoded
@@ -56,14 +57,41 @@ enum BedrockKey {
 
     enum State: String { case ok, expired, missing, unrecognized }
 
+    /// Which backend every Claude process uses: env.CLAUDE_CODE_USE_BEDROCK "1"/"true" is Bedrock,
+    /// anything else (missing, "0") the subscription (docs/plan-bedrock-key.md → Backend).
+    enum Backend: String, Sendable { case bedrock, subscription }
+
+    static func backend(settings: [String: Any]?) -> Backend {
+        let raw = ((settings?["env"] as? [String: Any])?[backendEnvName] as? String)?
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        return raw == "1" || raw == "true" ? .bedrock : .subscription
+    }
+
+    /// The laptop is signed in to a Claude subscription: the login keychain has the Claude Code
+    /// credentials item. Only looks the item up (no -w), so macOS never prompts.
+    /// `MCLAUDE_SUBSCRIPTION_SIGNED_IN` ("0"/"1") overrides it for tests.
+    static func subscriptionSignedIn() -> Bool {
+        if let forced = ProcessInfo.processInfo.environment["MCLAUDE_SUBSCRIPTION_SIGNED_IN"] { return forced == "1" }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        p.arguments = ["find-generic-password", "-s", "Claude Code-credentials"]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return false }
+        p.waitUntilExit()
+        return p.terminationStatus == 0
+    }
+
     /// The `GET /bedrock/key` body, worked out from the settings.json contents.
     struct Status {
         let state: State
         let issuedAt: Date?
         let expiresAt: Date?
         let region: String
+        let backend: Backend
 
         init(settings: [String: Any]?, now: Date = Date()) {
+            backend = BedrockKey.backend(settings: settings)
             let env = settings?["env"] as? [String: Any]
             let r = (env?["AWS_REGION"] as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
             region = r.isEmpty ? BedrockKey.defaultRegion : r
@@ -77,7 +105,8 @@ enum BedrockKey {
         }
 
         var json: [String: Any] {
-            var out: [String: Any] = ["state": state.rawValue, "region": region, "consoleUrl": BedrockKey.consoleUrl(region: region)]
+            var out: [String: Any] = ["state": state.rawValue, "region": region, "consoleUrl": BedrockKey.consoleUrl(region: region),
+                                      "backend": backend.rawValue]
             if let issuedAt { out["issuedAt"] = Self.iso.string(from: issuedAt) }
             if let expiresAt { out["expiresAt"] = Self.iso.string(from: expiresAt) }
             return out
@@ -137,23 +166,28 @@ enum BedrockKey {
 
     struct InstallError: Error { let reason: String }
 
-    /// The settings file with only env.AWS_BEARER_TOKEN_BEDROCK set to `key`, plus
-    /// CLAUDE_CODE_USE_BEDROCK / AWS_REGION when env lacks them. When the variable exists as a
-    /// string and nothing needs adding, only its value is replaced in the text, so every other
-    /// byte stays as it was; otherwise the file is re-serialized (pretty-printed). The result is
-    /// parsed back and must hold exactly the intended values.
+    /// The settings file for a key install: env.AWS_BEARER_TOKEN_BEDROCK set to `key` and
+    /// CLAUDE_CODE_USE_BEDROCK to "1" (an install switches to Bedrock), plus AWS_REGION when env lacks it.
     static func updatedSettings(_ original: Data, key: String) throws -> Data {
+        try updatedSettings(original, set: [envName: key, backendEnvName: "1"], defaults: ["AWS_REGION": defaultRegion])
+    }
+
+    /// The settings file with the env values in `set` changed, plus `defaults` for names env lacks.
+    /// When every name in `set` exists as a string and nothing needs adding, only those values are
+    /// replaced in the text, so every other byte stays as it was; otherwise the file is
+    /// re-serialized (pretty-printed). The result is parsed back and must hold exactly the
+    /// intended values.
+    static func updatedSettings(_ original: Data, set values: [String: String], defaults: [String: String] = [:]) throws -> Data {
         guard let root = try? JSONSerialization.jsonObject(with: original) else {
             throw InstallError(reason: "it isn't valid JSON")
         }
         guard var settings = root as? [String: Any] else { throw InstallError(reason: "it isn't a JSON object") }
         let rawEnv = settings["env"] ?? [String: Any]()
         guard var env = rawEnv as? [String: Any] else { throw InstallError(reason: "env isn't an object") }
-        let hadKey = env[envName] is String
+        let hadAll = values.keys.allSatisfy { env[$0] is String }
         var added = false
-        if env["CLAUDE_CODE_USE_BEDROCK"] == nil { env["CLAUDE_CODE_USE_BEDROCK"] = "1"; added = true }
-        if env["AWS_REGION"] == nil { env["AWS_REGION"] = defaultRegion; added = true }
-        env[envName] = key
+        for (name, value) in defaults where env[name] == nil && values[name] == nil { env[name] = value; added = true }
+        for (name, value) in values { env[name] = value }
         settings["env"] = env
         let expected = NSDictionary(dictionary: settings)
 
@@ -161,16 +195,27 @@ enum BedrockKey {
             guard let back = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return false }
             return NSDictionary(dictionary: back).isEqual(expected)
         }
+        func envValue(_ data: Data, _ name: String) -> String? {
+            let back = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            return (back?["env"] as? [String: Any])?[name] as? String
+        }
 
-        if hadKey, !added {
+        if hadAll, !added {
             let encoder = JSONEncoder()
             encoder.outputFormatting = .withoutEscapingSlashes
-            let literal = try encoder.encode(key)   // a JSON string, escaped
-            for range in stringValueRanges(of: envName, in: original) {
-                var data = Data(original)
-                data.replaceSubrange(data.startIndex + range.lowerBound..<data.startIndex + range.upperBound, with: literal)
-                if parsesAsExpected(data) { return data }
+            var data = Data(original)
+            var replacedAll = true
+            for (name, value) in values.sorted(by: { $0.key < $1.key }) {
+                let literal = try encoder.encode(value)   // a JSON string, escaped
+                var replaced = false
+                for range in stringValueRanges(of: name, in: data) {
+                    var candidate = data
+                    candidate.replaceSubrange(candidate.startIndex + range.lowerBound..<candidate.startIndex + range.upperBound, with: literal)
+                    if envValue(candidate, name) == value { data = candidate; replaced = true; break }
+                }
+                if !replaced { replacedAll = false; break }
             }
+            if replacedAll, parsesAsExpected(data) { return data }
         }
         let data = try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         guard parsesAsExpected(data) else { throw InstallError(reason: "the new file didn't read back") }
@@ -214,10 +259,21 @@ enum BedrockKey {
     /// in the same folder and rename it over the original (mode 600). Nothing is written when
     /// the file can't be read or parsed.
     static func install(key: String, path: String = settingsPath) throws {
+        try rewrite(path: path) { try updatedSettings($0, key: key) }
+    }
+
+    /// Set env.CLAUDE_CODE_USE_BEDROCK to "1" or "0" ("0", never removed: a running process keeps
+    /// a deleted variable), written like an install.
+    static func setBackend(_ backend: Backend, path: String = settingsPath) throws {
+        try rewrite(path: path) { try updatedSettings($0, set: [backendEnvName: backend == .bedrock ? "1" : "0"]) }
+    }
+
+    /// Back up, then replace the file with `update(original)` atomically (mode 600).
+    private static func rewrite(path: String, _ update: (Data) throws -> Data) throws {
         let fm = FileManager.default
         let target = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
         guard let original = fm.contents(atPath: target) else { throw InstallError(reason: "can't read \(path)") }
-        let updated = try updatedSettings(original, key: key)
+        let updated = try update(original)
         try writePrivate(original, to: target + ".bak-bedrock")
         let dir = (target as NSString).deletingLastPathComponent
         let temp = "\(dir)/.\((target as NSString).lastPathComponent).\(UUID().uuidString).tmp"
@@ -253,7 +309,7 @@ extension BedrockKey {
     /// What `PUT /bedrock/key` did (docs/plan-bedrock-key.md → Endpoints).
     enum PutOutcome: Sendable, Equatable {
         case notAKey, alreadyExpired, rejected(String), unreachable(String), settingsError(String)
-        case installed(continued: [String])
+        case installed(continued: [String], switched: Bool)
     }
 
     /// Check a pasted key, install it, then continue the sessions that failed on the old one.
@@ -267,7 +323,8 @@ extension BedrockKey {
         }
         guard let decoded = decode(key) else { return rejected("not a key", .notAKey) }
         guard decoded.expiresAt > Date() else { return rejected("already expired", .alreadyExpired) }
-        switch await check(key: key, region: current(path: path).region) {
+        let before = current(path: path)
+        switch await check(key: key, region: before.region) {
         case .accepted: break
         case .rejected(let m): return rejected("Bedrock: \(m)", .rejected(m))
         case .unreachable(let m): return rejected("unreachable: \(m)", .unreachable(m))
@@ -282,7 +339,40 @@ extension BedrockKey {
         let expires = Status.iso.string(from: decoded.expiresAt)
         print("[bedrock] key installed, expires \(expires); continuing \(continued.count) session(s)")
         Telemetry.shared.log("mclaude.bedrock.key_installed", attributes: ["mclaude.bedrock.expires_at": expires, "mclaude.bedrock.continued": continued.count])  // telemetry
-        return .installed(continued: continued)
+        return .installed(continued: continued, switched: before.backend == .subscription)
+    }
+
+    /// What `PUT /claude/backend` did (docs/plan-bedrock-key.md → Endpoints).
+    enum BackendOutcome: Sendable, Equatable {
+        case noKey, keyExpired, notSignedIn, settingsError(String)
+        case switched(continued: [String])
+    }
+
+    /// Switch the backend after the guards, then (to the subscription) continue the sessions that
+    /// failed on Bedrock. Already on `backend`: nothing written, nothing continued.
+    static func switchBackend(to backend: Backend, path: String = settingsPath,
+                              signedIn: @Sendable () -> Bool = { subscriptionSignedIn() },
+                              continueSessions: @Sendable () async -> [String]) async -> BackendOutcome {
+        let status = current(path: path)
+        switch backend {
+        case .bedrock:
+            if status.state == .missing { return .noKey }
+            if status.state == .expired { return .keyExpired }
+        case .subscription:
+            if !signedIn() { return .notSignedIn }
+        }
+        if status.backend == backend { return .switched(continued: []) }
+        do {
+            try setBackend(backend, path: path)
+        } catch {
+            let reason = (error as? InstallError)?.reason ?? error.localizedDescription
+            print("[bedrock] backend switch failed: \(reason)")
+            return .settingsError(reason)
+        }
+        let continued = backend == .subscription ? await continueSessions() : []
+        print("[bedrock] backend switched to \(backend.rawValue); continuing \(continued.count) session(s)")
+        Telemetry.shared.log("mclaude.claude.backend_switched", attributes: ["mclaude.claude.backend": backend.rawValue, "mclaude.bedrock.continued": continued.count])  // telemetry
+        return .switched(continued: continued)
     }
 }
 
@@ -320,8 +410,9 @@ struct BedrockExpiryPushes {
     private var sent: Set<Push> = []
     private var started = false
 
-    /// Pushes to send now. `expiresAt` is nil for a missing or unrecognized key.
-    mutating func due(expiresAt: Date?, now: Date = Date()) -> [Push] {
+    /// Pushes to send now. `expiresAt` is nil for a missing or unrecognized key. `silenced` (on the
+    /// subscription backend): thresholds that pass count as sent, but nothing goes out.
+    mutating func due(expiresAt: Date?, silenced: Bool = false, now: Date = Date()) -> [Push] {
         let first = !started
         started = true
         guard let expiresAt else { return [] }
@@ -336,6 +427,6 @@ struct BedrockExpiryPushes {
         } else if soonDue, sent.insert(.soon).inserted {
             out.append(.soon)
         }
-        return out
+        return silenced ? [] : out
     }
 }

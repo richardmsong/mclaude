@@ -150,7 +150,8 @@ await monitor.start()
 let bedrockPushTask = Task {
     var pushes = BedrockExpiryPushes()
     while !Task.isCancelled {
-        for push in pushes.due(expiresAt: BedrockKey.current().expiresAt) {   // nil: missing or unrecognized
+        let key = BedrockKey.current()
+        for push in pushes.due(expiresAt: key.expiresAt, silenced: key.backend == .subscription) {   // nil: missing or unrecognized
             await pushNotifier.notify(title: push.title, body: push.body, sessionId: "", userId: await sessionStore.ownerUserId,
                                       kind: .bedrockKey, thread: "mclaude-bedrock-key")
         }

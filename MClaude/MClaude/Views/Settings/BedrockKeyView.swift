@@ -1,10 +1,12 @@
 import SwiftUI
 
-// Bedrock key (docs/plan-bedrock-key.md → iOS app): Settings row value, the Bedrock key screen,
-// and the texts the drawer warning row and transcript card share.
+// Claude backend and Bedrock key (docs/plan-bedrock-key.md → iOS app): Settings row value, the
+// Claude backend screen, and the texts the drawer warning row and transcript card share.
 
 enum BedrockKeyText {
-    static let ownerOnly = "Only the laptop owner can update the Bedrock key."
+    static let ownerOnly = "Only the laptop owner can change the Claude backend."
+    /// `PUT /claude/backend` is 404 on a server from before the backend switch.
+    static let switchUnavailable = "This server can't switch the backend yet. Update mclaude-server on the Mac."
     /// The server's `consoleUrl` for us-east-1, for when the state couldn't be fetched.
     static let defaultConsoleUrl =
         "https://us-east-1.console.aws.amazon.com/bedrock/home?region=us-east-1#/api-keys?tab=short-term"
@@ -16,8 +18,9 @@ enum BedrockKeyText {
         return h > 0 ? "\(h) h \(m) m left" : "\(m) m left"
     }
 
-    /// The Settings row's trailing value and its colour.
-    static func settingsValue(_ key: BedrockKeyStatus, now: Date) -> (text: String, color: Color) {
+    /// The Settings row's trailing value after `Bedrock · ` (nil on the subscription), and its colour.
+    static func settingsValue(_ key: BedrockKeyStatus, now: Date) -> (text: String, color: Color)? {
+        guard key.backend == .bedrock else { return nil }
         switch key.state(at: now) {
         case .ok:
             let left = key.timeLeft(at: now) ?? 0
@@ -40,8 +43,9 @@ enum BedrockKeyText {
         }
     }
 
-    /// The drawer warning: expired, or `ok` with under an hour left. Nil otherwise.
+    /// The drawer warning, on Bedrock only: expired, or `ok` with under an hour left. Nil otherwise.
     static func drawerWarning(_ key: BedrockKeyStatus, now: Date) -> (text: String, color: Color)? {
+        guard key.backend == .bedrock else { return nil }
         switch key.state(at: now) {
         case .expired: return ("Bedrock key expired", Theme.danger)
         case .ok:
@@ -64,23 +68,43 @@ enum BedrockKeyText {
         return "\(sentence ? day.lowercased() : day) \(time)"
     }
 
-    /// `Installed. Expires today 3:15 PM. Continuing 3 sessions.`
+    /// The Backend section's line: `New turns in every session use Bedrock, including terminal sessions on the Mac.`
+    static func backendLine(_ backend: BedrockKeyStatus.Backend) -> String {
+        let name = backend == .bedrock ? "Bedrock" : "the subscription"
+        return "New turns in every session use \(name), including terminal sessions on the Mac."
+    }
+
+    /// ` Continuing 3 sessions.` after a switch, or nil when none were continued.
+    static func continuing(_ key: BedrockKeyStatus) -> String? {
+        let continued = key.continued?.count ?? 0
+        return continued > 0 ? " Continuing \(McpText.sessions(continued))." : nil
+    }
+
+    /// `Installed. Expires today 3:15 PM. Switched to Bedrock. Continuing 3 sessions.`
     static func installed(_ key: BedrockKeyStatus) -> String {
         var line = "Installed."
         if let expiresAt = key.expiresAt { line += " Expires \(relative(expiresAt, sentence: true))." }
+        if key.switched == true { line += " Switched to Bedrock." }
         let continued = key.continued?.count ?? 0
         if continued > 0 { line += " Continuing \(McpText.sessions(continued))." }
         return line
     }
 }
 
-/// Settings → Bedrock key: the current key's state, and pasting a new one.
+/// Settings → Claude backend: the backend picker, the current key's state, and pasting a new one.
 struct BedrockKeyView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.scenePhase) private var scenePhase
     @State private var key = ""
+    @FocusState private var keyFocused: Bool
     @State private var installing = false
     @State private var installError: String?
     @State private var installedLine: String?
+    /// The backend a `PUT /claude/backend` in flight asks for; the picker shows it meanwhile.
+    @State private var switchingTo: BedrockKeyStatus.Backend?
+    @State private var switchError: String?
+    /// ` Continuing 3 sessions.` after a switch, until the screen next refreshes.
+    @State private var switchContinued: String?
 
     private var canInstall: Bool { !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !installing }
 
@@ -93,6 +117,7 @@ struct BedrockKeyView: View {
                 }
                 .listRowBackground(Theme.bgRaised)
             } else {
+                if let status = appState.bedrockKey { backendSection(status) }
                 currentKeySection
                 newKeySection
             }
@@ -101,10 +126,81 @@ struct BedrockKeyView: View {
         .foregroundStyle(Theme.textPrimary)
         .scrollContentBackground(.hidden)
         .background(Theme.bgPage)
-        .navigationTitle("Bedrock key")
+        .navigationTitle("Claude backend")
         .navigationBarTitleDisplayMode(.inline)
         // On appear; returning to the foreground refreshes it app-wide (MClaudeApp), which this reads.
         .task { await appState.refreshBedrockKey() }
+        .onChange(of: scenePhase) { _, phase in
+            // The screen refreshes: the switch's "Continuing N sessions." goes
+            if phase == .active { switchContinued = nil }
+        }
+    }
+
+    // MARK: Backend
+
+    private func backendSection(_ status: BedrockKeyStatus) -> some View {
+        let selection = Binding<BedrockKeyStatus.Backend>(
+            get: { switchingTo ?? status.backend },
+            set: { switchBackend(to: $0) })
+        return Section {
+            VStack(alignment: .leading, spacing: 10) {
+                Picker("Backend", selection: selection) {
+                    Text("Subscription").tag(BedrockKeyStatus.Backend.subscription)
+                    Text("Bedrock").tag(BedrockKeyStatus.Backend.bedrock)
+                }
+                .pickerStyle(.segmented)
+                .disabled(switchingTo != nil || installing)
+
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    (Text(BedrockKeyText.backendLine(status.backend))
+                        .foregroundStyle(Theme.textSecondary)
+                     + Text(switchContinued ?? "")
+                        .foregroundStyle(Theme.success))
+                        .font(.claudeCaption)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if switchingTo != nil {
+                        Spacer(minLength: 0)
+                        ProgressView().controlSize(.small)
+                    }
+                }
+
+                if let switchError {
+                    Text(switchError)
+                        .font(.claudeCaption)
+                        .foregroundStyle(Theme.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.vertical, 4)
+        } header: {
+            sectionHeader("Backend")
+        }
+        .listRowBackground(Theme.bgRaised)
+    }
+
+    /// Tapping the other segment: `PUT /claude/backend` right away, no confirmation. On failure the
+    /// picker snaps back to the current backend and the server's text shows below the line.
+    private func switchBackend(to backend: BedrockKeyStatus.Backend) {
+        guard switchingTo == nil, !installing, let current = appState.bedrockKey?.backend, backend != current else { return }
+        switchingTo = backend
+        switchError = nil
+        switchContinued = nil
+        Task {
+            do {
+                let status = try await appState.client.setClaudeBackend(backend)
+                appState.bedrockKeyInstalled(status)
+                switchContinued = BedrockKeyText.continuing(status)
+            } catch {
+                switch McpText.status(of: error) {
+                case 403: switchError = BedrockKeyText.ownerOnly
+                case 404: switchError = BedrockKeyText.switchUnavailable
+                default: switchError = McpText.message(for: error)
+                }
+                // No key, or an expired one: paste a new key below
+                if backend == .bedrock, McpText.status(of: error) == 409 { keyFocused = true }
+            }
+            switchingTo = nil
+        }
     }
 
     // MARK: Current key
@@ -178,6 +274,7 @@ struct BedrockKeyView: View {
             .accessibilityHint("Opens the Bedrock API keys page in your browser")
 
             SecureField("Paste the key (bedrock-api-key-…)", text: $key)
+                .focused($keyFocused)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .submitLabel(.done)
@@ -242,12 +339,15 @@ struct BedrockKeyView: View {
         installing = true
         installError = nil
         installedLine = nil
+        keyFocused = false
         Task {
             do {
                 let status = try await appState.client.installBedrockKey(text)
                 appState.bedrockKeyInstalled(status)
                 key = ""
                 installedLine = BedrockKeyText.installed(status)
+                // The backend is now Bedrock: a failed switch's message no longer applies
+                switchError = nil
             } catch {
                 installError = McpText.status(of: error) == 403 ? BedrockKeyText.ownerOnly : McpText.message(for: error)
             }

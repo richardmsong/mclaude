@@ -13,7 +13,7 @@ struct RootView: View {
     @State private var showSystem = false
     @State private var showUsage = false
     @State private var showSettings = false
-    /// Settings opens on the Bedrock key screen (`openBedrockKeyRequest`).
+    /// Settings opens on the Claude backend screen (`openBedrockKeyRequest`).
     @State private var settingsOnBedrockKey = false
     @State private var didAutoSelect = false
     @State private var isCreatingInProject = false
@@ -208,7 +208,7 @@ struct RootView: View {
             appState.openSessionRequest = nil
         }
         .onChange(of: appState.openBedrockKeyRequest) { _, requested in
-            // Drawer warning row, transcript card or a push tap: Settings → Bedrock key
+            // Drawer warning row, transcript card or a push tap: Settings → Claude backend
             if requested { openBedrockKey() }
         }
         .onChange(of: appState.findingFocus) { _, focus in
@@ -273,7 +273,7 @@ struct RootView: View {
         return false
     }
 
-    /// Open Settings on the Bedrock key screen (docs/plan-bedrock-key.md): close the drawer and any
+    /// Open Settings on the Claude backend screen (docs/plan-bedrock-key.md): close the drawer and any
     /// open sheet first. Sheets this view owns close through their flags; one a child presented
     /// (Info, MCP servers, event detail…) is dismissed through UIKit.
     private func openBedrockKey() {
