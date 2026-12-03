@@ -25,6 +25,15 @@ final class ClaudeProcess: @unchecked Sendable {
 
     var pid: Int32 { process.processIdentifier }
 
+    /// The token to give Claude as CLAUDE_CODE_OAUTH_TOKEN: only a real Claude OAuth token
+    /// (`sk-ant-oat…`). Sessions may carry the app's own MClaude token (`mcs_…`), which the
+    /// Anthropic API rejects with 401; without one Claude uses the laptop's sign-in
+    /// (docs/plan-bedrock-key.md → Overview).
+    nonisolated static func claudeOAuthToken(_ token: String?) -> String? {
+        guard let t = token?.trimmingCharacters(in: .whitespacesAndNewlines), t.hasPrefix("sk-ant-oat") else { return nil }
+        return t
+    }
+
     init(claudePath: String, sessionId: String, resume: Bool, cwd: String, oauthToken: String?, skipPermissions: Bool = false) {
         var args = [
             "--print", "--verbose",
@@ -45,7 +54,7 @@ final class ClaudeProcess: @unchecked Sendable {
         process.arguments = args
         process.currentDirectoryURL = URL(fileURLWithPath: cwd)
         var env = ProcessInfo.processInfo.environment
-        if let oauthToken { env["CLAUDE_CODE_OAUTH_TOKEN"] = oauthToken }
+        if let token = ClaudeProcess.claudeOAuthToken(oauthToken) { env["CLAUDE_CODE_OAUTH_TOKEN"] = token }
         // launchd gives us a minimal PATH; Claude's Bash tool needs the user's usual one
         let extra = ["/opt/homebrew/bin", "/usr/local/bin", "\(NSHomeDirectory())/.local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
         env["PATH"] = (extra + (env["PATH"]?.split(separator: ":").map(String.init) ?? [])).joined(separator: ":")
