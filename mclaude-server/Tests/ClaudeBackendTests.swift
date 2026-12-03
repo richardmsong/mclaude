@@ -123,3 +123,14 @@ final class ClaudeBackendTests: XCTestCase {
         XCTAssertEqual(q.due(expiresAt: expires, now: expires.addingTimeInterval(60)), [])
     }
 }
+
+/// docs/plan-bedrock-key.md → Overview: only a real Claude OAuth token reaches Claude.
+final class ClaudeOAuthTokenTests: XCTestCase {
+    func testOnlyClaudeOAuthTokensArePassed() {
+        XCTAssertNil(ClaudeProcess.claudeOAuthToken(nil))
+        XCTAssertNil(ClaudeProcess.claudeOAuthToken("mcs_ac0bd7479100000000000000000000000000000000000000000000000000000000"))
+        XCTAssertNil(ClaudeProcess.claudeOAuthToken(""))
+        XCTAssertNil(ClaudeProcess.claudeOAuthToken("sk-ant-api03-abc"))   // an API key isn't an OAuth token
+        XCTAssertEqual(ClaudeProcess.claudeOAuthToken(" sk-ant-oat01-abc\n"), "sk-ant-oat01-abc")
+    }
+}

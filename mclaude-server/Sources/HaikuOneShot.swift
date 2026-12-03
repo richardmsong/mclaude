@@ -24,7 +24,7 @@ enum HaikuOneShot {
         process.arguments = ["-p", prompt, "--model", "haiku", "--output-format", "text", "--no-session-persistence"]
         process.currentDirectoryURL = URL(fileURLWithPath: dir)
         var env = ProcessInfo.processInfo.environment
-        if let oauthToken { env["CLAUDE_CODE_OAUTH_TOKEN"] = oauthToken }
+        if let token = ClaudeProcess.claudeOAuthToken(oauthToken) { env["CLAUDE_CODE_OAUTH_TOKEN"] = token }
         let extra = ["/opt/homebrew/bin", "/usr/local/bin", "\(NSHomeDirectory())/.local/bin", "/usr/bin", "/bin"]
         env["PATH"] = (extra + (env["PATH"]?.split(separator: ":").map(String.init) ?? [])).joined(separator: ":")
         process.environment = env
