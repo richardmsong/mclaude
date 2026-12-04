@@ -1145,6 +1145,17 @@ func buildRouter(monitor: SessionManager, broadcaster: WSBroadcaster, sessionSto
         return jsonObjectResponse(.ok, bedrockBody())
     }
 
+    // Usage page → Plan limits: the subscription's 5-hour and weekly limits (owner only).
+    let planLimits = PlanLimits()
+    router.get("/usage/limits") { request, _ in
+        guard let userId = await requireAuth(request: request) else { return unauthorized }
+        guard await isLaptopOwner(userId) else {
+            return jsonObjectResponse(.ok, ["available": false, "reason": "not_owner"])
+        }
+        let backend = BedrockKey.backend(settings: BedrockKey.readSettings()).rawValue
+        return jsonObjectResponse(.ok, await planLimits.body(backend: backend))
+    }
+
     router.put("/claude/backend") { request, _ in
         if let denied = await mcpOwnerGuard(request) { return denied }
         guard let raw = try await readJSONObject(request)?["backend"] as? String,
