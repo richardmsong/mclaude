@@ -2,14 +2,18 @@ import Charts
 import SwiftUI
 
 /// Usage page (docs/design-claude-uplift.md → Usage page): tokens and estimated list-price cost for
-/// all Claude Code use on the laptop, in calendar windows (today, this week, this month, lifetime).
+/// all Claude Code use on the laptop, in windows (today, last 7 days, last 30 days, lifetime).
 struct UsageView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
 
     enum Window: String, CaseIterable, Identifiable {
-        case today = "Today", week = "This week", month = "This month", lifetime = "Lifetime"
+        case today = "Today", last7 = "7 days", last30 = "30 days", lifetime = "Lifetime"
         var id: String { rawValue }
+        /// The totals card's title.
+        var title: String {
+            switch self { case .last7: "Last 7 days"; case .last30: "Last 30 days"; default: rawValue }
+        }
     }
 
     /// Bar size of the chart: days for this week / this month; Lifetime picks from its span.
@@ -52,8 +56,8 @@ struct UsageView: View {
     private func start(of window: Window, now: Date = Date()) -> Date {
         switch window {
         case .today: return calendar.startOfDay(for: now)
-        case .week: return calendar.dateInterval(of: .weekOfYear, for: now)?.start ?? calendar.startOfDay(for: now)
-        case .month: return calendar.dateInterval(of: .month, for: now)?.start ?? calendar.startOfDay(for: now)
+        case .last7: return calendar.date(byAdding: .day, value: -6, to: calendar.startOfDay(for: now)) ?? calendar.startOfDay(for: now)
+        case .last30: return calendar.date(byAdding: .day, value: -29, to: calendar.startOfDay(for: now)) ?? calendar.startOfDay(for: now)
         case .lifetime: return firstUsageDay ?? calendar.startOfDay(for: now)
         }
     }
@@ -188,7 +192,7 @@ struct UsageView: View {
         let t = totals
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                cardTitle(window.rawValue)
+                cardTitle(window.title)
                 Spacer()
                 if window == .lifetime, let first = firstUsageDay {
                     Text("Since \(first.formatted(.dateTime.month(.abbreviated).day().year()))")
@@ -244,7 +248,7 @@ struct UsageView: View {
 
     private func axisFormat(_ bucket: Bucket, crossesYear: Bool) -> Date.FormatStyle {
         switch bucket {
-        case .day: return window == .week ? .dateTime.weekday(.narrow) : .dateTime.day()
+        case .day: return window == .last7 ? .dateTime.weekday(.narrow) : .dateTime.day()
         case .week: return .dateTime.month(.abbreviated).day()
         case .month: return crossesYear ? .dateTime.month(.abbreviated).year(.twoDigits) : .dateTime.month(.abbreviated)
         }
