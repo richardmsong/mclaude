@@ -423,6 +423,14 @@ public struct APIClient: Sendable {
         return try decoder.decode(UsageSummary.self, from: data)
     }
 
+    /// The subscription's 5-hour and weekly limits, for the Usage page.
+    public func fetchPlanLimits() async throws -> PlanLimits {
+        let request = authedRequest(url: config.baseURL.appendingPathComponent("usage/limits"))
+        let (data, response) = try await observedData(for: request)
+        try Self.requireSuccess(response)
+        return try decoder.decode(PlanLimits.self, from: data)
+    }
+
     /// End a session: the server stops Claude and forgets it (the transcript stays on disk).
     public func endSession(id: String) async throws {
         let url = config.baseURL.appendingPathComponent("sessions/\(id)")

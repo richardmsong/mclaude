@@ -27,6 +27,7 @@ struct UsageView: View {
 
     @State private var window: Window = .today
     @State private var summary: UsageSummary?
+    @State private var planLimits: PlanLimits?
     @State private var loadState: LoadState = .loading
     @State private var selectedDay: Date?
     @State private var showAllProjects = false
@@ -112,6 +113,7 @@ struct UsageView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    if let planLimits, showsPlanLimits(planLimits) { planLimitsCard(planLimits) }
                     Picker("Period", selection: $window) {
                         ForEach(Window.allCases) { Text($0.rawValue).tag($0) }
                     }
@@ -297,6 +299,93 @@ struct UsageView: View {
         .claudeCard()
     }
 
+    // MARK: Plan limits
+
+    /// Shown when the server has limits, or to explain that the sign-in token needs refreshing.
+    private func showsPlanLimits(_ p: PlanLimits) -> Bool {
+        p.available || p.reason == "token_expired"
+    }
+
+    private func planLimitsCard(_ p: PlanLimits) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                cardTitle(p.plan.map { "Plan limits · \($0.capitalized)" } ?? "Plan limits")
+                Spacer()
+                if let at = p.fetchedAt {
+                    Text("As of \(at.formatted(.dateTime.hour().minute()))")
+                        .font(.claudeFootnote)
+                        .foregroundStyle(Theme.textMuted)
+                }
+            }
+            if !p.available {
+                Text("Limits will show again once Claude Code refreshes its sign-in (the next time a session runs).")
+                    .font(.claudeFootnote)
+                    .foregroundStyle(Theme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(p.limits ?? []) { limit in limitRow(limit) }
+            if let extra = p.extraUsage, extra.enabled {
+                Text("Extra usage: \(money(extra.used, extra.currency)) of \(extra.limit.map { money($0, extra.currency) } ?? "no limit")")
+                    .font(.claudeFootnote)
+                    .foregroundStyle(Theme.textMuted)
+            }
+            if p.available, p.backend == "bedrock" {
+                Text("Claude runs on Bedrock now, so these limits aren't being used.")
+                    .font(.claudeFootnote)
+                    .foregroundStyle(Theme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .claudeCard()
+    }
+
+    private func limitRow(_ limit: PlanLimits.Limit) -> some View {
+        let fraction = min(max(limit.percent / 100, 0), 1)
+        let color = limit.percent >= 100 ? Theme.danger : limit.percent >= 80 ? Theme.warning : Theme.clay
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(limit.label)
+                    .font(.claudeCaption)
+                    .foregroundStyle(Theme.textSecondary)
+                Spacer()
+                Text("\(Int(limit.percent.rounded()))%")
+                    .font(.claudeCaptionSemibold)
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.textPrimary)
+            }
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Theme.bgSunken)
+                    Capsule().fill(color).frame(width: geo.size.width * fraction)
+                }
+            }
+            .frame(height: 6)
+            if let resets = limit.resetsAt {
+                Text("Resets \(resetLabel(resets))")
+                    .font(.claudeFootnote)
+                    .foregroundStyle(Theme.textMuted)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(limit.label) limit, \(Int(limit.percent.rounded())) percent used"
+                            + (limit.resetsAt.map { ", resets \(resetLabel($0))" } ?? ""))
+    }
+
+    /// "6:29 AM" later today, "Tue 11:59 PM" within 6 days, otherwise "Dec 9".
+    private func resetLabel(_ date: Date, now: Date = Date()) -> String {
+        if calendar.isDate(date, inSameDayAs: now) { return date.formatted(.dateTime.hour().minute()) }
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: now), to: calendar.startOfDay(for: date)).day ?? 0
+        if days >= 0, days <= 6 { return date.formatted(.dateTime.weekday(.abbreviated).hour().minute()) }
+        return date.formatted(.dateTime.month(.abbreviated).day())
+    }
+
+    private func money(_ amount: Double, _ currency: String?) -> String {
+        guard let currency else { return String(format: "%.2f", amount) }
+        return amount.formatted(.currency(code: currency))
+    }
+
     private func listCard(_ title: String, rows: [(name: String, usage: UsageTotals)], mono: Bool, limit: Int?) -> some View {
         let shown = limit.map { Array(rows.prefix($0)) } ?? rows
         return VStack(alignment: .leading, spacing: 10) {
@@ -366,6 +455,7 @@ struct UsageView: View {
     // MARK: Loading
 
     private func load() async {
+        async let limits: Void = loadPlanLimits()
         if summary == nil { loadState = .loading }
         do {
             // Every recorded day: each window, Lifetime included, is filtered from this one response
@@ -378,5 +468,11 @@ struct UsageView: View {
                 loadState = .failed(error.localizedDescription)
             }
         }
+        await limits
+    }
+
+    /// Independent of the usage cards: a failure (e.g. an older server) just hides the card.
+    private func loadPlanLimits() async {
+        planLimits = try? await appState.client.fetchPlanLimits()
     }
 }
