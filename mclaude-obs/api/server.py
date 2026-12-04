@@ -1060,6 +1060,12 @@ KEYBOARD_START_COND = r"""(
                              >= parseDateTime64BestEffortOrZero(JSONExtractString(full_body, 'stall_started_at'), 3),
                     JSONExtractArrayRaw(full_body, 'recent_keyboard')))"""
 
+# A Bedrock API key that has run out is expected: short-term keys last up to 12 hours, and the
+# server already pushes "expires in 30 min" and "expired" and shows the Bedrock key card
+# (docs/plan-bedrock-key.md). Its model errors don't open Ops findings (Ops F-72..F-75: one
+# expiry opened four). Any other auth error (401 Invalid bearer token, a rejected key) still does.
+BEDROCK_KEY_EXPIRED_COND = "(position(attrs['error'], 'Bearer Token has expired') > 0)"
+
 Q_TRIGGER_LOGS = f"""
 SELECT tns, svc, name, trace_id, span_id, sid, attrs, body FROM (
     SELECT toUnixTimestamp64Nano(Timestamp) AS tns, ServiceName AS svc, {EV_EXPR} AS name, TraceId AS trace_id,
@@ -1077,7 +1083,7 @@ WHERE {NOT_OPS} AND (
     OR (svc IN {{server:Array(String)}} AND (
             (name = '{EV_EXITED}' AND (attrs['mclaude.expected'] = 'false' OR attrs['expected'] = 'false'))
             OR name = '{EV_RESTART}'))
-    OR (svc IN {{claude:Array(String)}} AND name = '{EV_API_ERROR}'))
+    OR (svc IN {{claude:Array(String)}} AND name = '{EV_API_ERROR}' AND NOT {BEDROCK_KEY_EXPIRED_COND}))
 ORDER BY tns
 LIMIT {OPS_SCAN_LIMIT}
 """
@@ -1096,7 +1102,8 @@ WHERE {NOT_OPS} AND (
             AND toInt32OrZero(attrs['http.response.status_code']) >= 500)
     OR (svc IN {{claude:Array(String)}} AND name = '{SPAN_LLM}'
             AND (status_code = 'Error' OR attrs['success'] = 'false' OR attrs['error'] != ''
-                 OR toInt32OrZero(attrs['status_code']) >= 400)))
+                 OR toInt32OrZero(attrs['status_code']) >= 400)
+            AND NOT {BEDROCK_KEY_EXPIRED_COND}))
 ORDER BY tns
 LIMIT {OPS_SCAN_LIMIT}
 """
