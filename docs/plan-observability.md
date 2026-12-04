@@ -36,6 +36,7 @@ Decided with Richard on 2026-11-08.
   - Localhost only (8123, 9000).
   - Database `otel`, with the standard OTel tables created by the exporter.
   - Raw data is kept 30 days.
+  - ClickHouse's own logs are kept 3 days (`mclaude-obs/clickhouse/system-logs.xml`; text log at warning level), and its profiling logs (trace, processors profile, query thread, views, span) are off. Unbounded, they reached 9.6 GB in a month, about 360 MB a day, next to 367 MB of telemetry, and helped fill the Mac's disk (Ops F-79).
 - **Transport:** phone traffic is plain HTTP inside the tailnet; Tailscale (WireGuard) already encrypts it. The app's App Transport Security settings get one exception: insecure HTTP is allowed to `ts.net` and its subdomains (Tailscale names) only. The existing "allow arbitrary loads" setting doesn't cover this, because iOS ignores it while "allow local networking" is also set.
 
 ## App telemetry

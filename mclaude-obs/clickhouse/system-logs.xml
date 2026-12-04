@@ -1,0 +1,29 @@
+<!-- ClickHouse's own logs (Ops F-79). Unbounded, they reached 9.6 GB in a month (about 360 MB a
+     day) next to 367 MB of telemetry, and helped fill the Mac's disk. Keep 3 days of the useful
+     ones, at warning level for the text log, and turn off the profiling ones nobody reads. -->
+<clickhouse>
+    <logger>
+        <level>warning</level>
+    </logger>
+    <text_log>
+        <level>warning</level>
+        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+    </text_log>
+    <query_log>
+        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+    </query_log>
+    <metric_log>
+        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+    </metric_log>
+    <part_log>
+        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+    </part_log>
+    <asynchronous_metric_log>
+        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+    </asynchronous_metric_log>
+    <trace_log remove="1"/>
+    <processors_profile_log remove="1"/>
+    <query_thread_log remove="1"/>
+    <query_views_log remove="1"/>
+    <opentelemetry_span_log remove="1"/>
+</clickhouse>
