@@ -32,6 +32,7 @@ Decided with Richard on 2026-11-08.
   - Receives OTLP over gRPC (4317) and HTTP (4318) on all interfaces. OrbStack can't bind a single host IP because containers run in its VM, so this matches how mclaude-server listens on :8377. The phone reaches it over Tailscale.
   - Memory limiter and batching.
   - Exports to ClickHouse with a file-backed persistent queue and unlimited retry, so a ClickHouse restart loses nothing.
+  - A backlog drains a few batches at a time: 2 export workers per signal, and each insert may take up to 2 minutes before it's retried. When Docker came back after 2.5 days down (2026-12-25), the default 10 workers per signal and a 10 s timeout turned the backlog into a retry storm: on the swapping Mac inserts took about 50 s, each timed-out insert was sent again while the first copy kept running, and ClickHouse ended up with 60 to 77 inserts at once. Live data stopped landing and every map query ran out of time.
 - **ClickHouse** 25.8:
   - Localhost only (8123, 9000).
   - Database `otel`, with the standard OTel tables created by the exporter.
@@ -494,7 +495,7 @@ Claude queries ClickHouse with SQL through `mclaude-obs/query.sh`, which is read
 
 - **Mac unreachable** (off the tailnet, Mac asleep): the outbox holds the data and sends it later.
 - **Collector down:** the outbox holds the data.
-- **ClickHouse down:** the collector's persistent queue holds the data until ClickHouse returns.
+- **ClickHouse down:** the collector's persistent queue holds the data until ClickHouse returns. The backlog then drains in order, oldest first, so the map can show "no data" until it reaches the present.
 - **Screenshot upload fails:** the screenshot record says `uploaded` false, with no path.
 - **Telemetry errors never change app behavior.**
 
