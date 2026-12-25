@@ -30,10 +30,14 @@ exporters:
     password: otel
     ttl: 720h
     create_schema: true
-    timeout: 10s
+    # A backlog (Docker down for days, then back) must drain a few batches at a time. With the
+    # defaults (10 workers per signal, 10 s), inserts on the swapping Mac took ~50 s, timed out,
+    # and were resent while the first copy kept running: 60-77 inserts at once, live data stuck.
+    timeout: 120s
     sending_queue:
       enabled: true
       storage: file_storage/queue
+      num_consumers: 2
     retry_on_failure:
       enabled: true
       initial_interval: 5s
