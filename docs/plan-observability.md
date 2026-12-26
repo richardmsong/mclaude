@@ -404,7 +404,7 @@ Part of the obs-api service.
 
 - **Scanning:** every 30 s it reads trigger records newer than its watermark. The watermark is persisted, so a restart neither repeats nor skips records.
 - **Signature:** each record gets one, made of the kind, the rule or record name, and the session ID if there is one.
-- **Dedupe:** a record whose signature matches a finding opened within the last hour is added to that finding (count + 1, last seen, plus its trace ID) instead of opening a new one.
+- **Dedupe:** a record whose signature matches a finding opened within the last hour, or a finding still waiting on Richard (`needs_you`), is added to that finding (count + 1, last seen, plus its trace ID) instead of opening a new one. Without the second case, a repeating trigger opened a new finding every hour while its question was unanswered (Ops F-88 to F-90).
 - **New findings:** a new signature opens finding `F-<n>` with status `new`.
 - **Rate limit:** at most 10 findings are delivered to Ops per hour. Past that, findings are recorded but not delivered, and one card per hour says "N more findings waiting".
 - **Findings store:** a SQLite file in the obs-api volume. Each finding has an id, signature, kind, title, first and last seen, count, trace IDs, status (`new`, `investigating`, `root_cause`, `fix_proposed`, `needs_you`, `resolved` or `not_a_bug`), the proof fields, and updated at.

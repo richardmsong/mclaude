@@ -1207,8 +1207,12 @@ class FindingsStore:
         with self.lock, self.db:
             if self.db.execute("INSERT OR IGNORE INTO seen (key, t) VALUES (?, ?)", (rec_key, t)).rowcount == 0:
                 return "seen"
+            # Same signature: fold into a finding opened within the hour, or into one still waiting on
+            # Richard (needs_you), so a repeating trigger doesn't open a new finding every hour while
+            # the question is open (Ops F-88 to F-90: four disk_low findings for one question).
             f = self.db.execute("SELECT n, trace_ids, first_seen, last_seen FROM findings WHERE signature = ? "
-                                "AND opened_at >= ? ORDER BY n DESC LIMIT 1", (signature, now - OPS_DEDUPE_S)).fetchone()
+                                "AND (opened_at >= ? OR status = 'needs_you') ORDER BY n DESC LIMIT 1",
+                                (signature, now - OPS_DEDUPE_S)).fetchone()
             if f:
                 traces = json.loads(f["trace_ids"])
                 if trace_id and trace_id not in traces and len(traces) < 100:
